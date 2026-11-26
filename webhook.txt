@@ -1,0 +1,1689 @@
+-- ==========================================
+-- AA Tracker: ส่งข้อมูลเข้า "เว็บแดชบอร์ด" + Discord Webhook (ใช้อย่างใดอย่างหนึ่งหรือทั้งคู่ก็ได้)
+-- ดัดแปลงจากสคริปต์ Webhook เดิม: ใช้วิธีอ่านข้อมูลเกมแบบเดิมทั้งหมด แล้วเพิ่มการส่งเข้าเว็บ
+-- ==========================================
+local WEBHOOK_URL = ""                                      -- Discord Webhook (ปล่อยว่าง "" แล้วส่งผ่าน AA_TRACKER_CFG ได้)
+local WEBSITE_API_URL = "https://waguri-shop.online/api/sync"    -- ปล่อยว่าง "" ได้ถ้ายังไม่มีเว็บ
+-- ⚠ ไฟล์นี้เหมาะสำหรับอัปขึ้น GitHub Public (ไม่ใส่คีย์ในไฟล์) — ส่งคีย์/Webhook เข้ามาทาง getgenv().AA_TRACKER_CFG ก่อนเรียก loadstring
+local WEBSITE_API_KEY = ""                                  -- รับค่าจาก getgenv().AA_TRACKER_CFG.key (ไม่ฝังคีย์ในไฟล์)
+local SYNC_INTERVAL = 5                                     -- ส่งข้อมูลสดเข้าเว็บทุกกี่วินาที
+local SHOW_ALL_INVENTORY = true        -- (Discord) true = แสดงไอเทมทั้งหมดในกระเป๋า
+local TEST_ON_EXECUTE = false          -- (Discord) true = ส่งข้อความทดสอบทันทีที่รัน
+local AUTO_RERUN = true               -- true = หลังวาร์ปเข้าด่าน/กลับ Lobby ให้สคริปต์รันตัวเองใหม่อัตโนมัติ (v2.0)
+local SCRIPT_VERSION = "aa-webhook-3.12"
+
+-- ลิงก์ Raw สำหรับโหลดตัวเองใหม่หลังวาร์ป (กรณีใช้ Repo Public กับ loadstring(game:HttpGet(...)))
+-- แก้ให้ตรงกับลิงก์ raw.githubusercontent.com ของคุณ หรือส่งทับผ่าน getgenv().AA_TRACKER_CFG.raw_url
+local GITHUB_RAW_URL = "https://raw.githubusercontent.com/france7556-glitch/aa-tracker/main/webhook.txt"
+
+-- ค่า GitHub Repo (กรณีใช้ Private Repo ผ่าน loader.lua หรือระบุแยกเป็น Owner/Repo/File)
+local GITHUB_OWNER = ""
+local GITHUB_REPO = ""
+local GITHUB_BRANCH = "main"
+local GITHUB_FILE = "webhook.txt"
+local GITHUB_TOKEN = ""
+
+print("[AA Tracker] เริ่มทำงาน " .. SCRIPT_VERSION .. " — ถ้าเห็นข้อความนี้แปลว่าสคริปต์รันได้")
+
+-- ค่าที่ส่งต่อมาจากผู้ใช้ก่อน loadstring(...) หรือจากรอบก่อนวาร์ป (AA_TRACKER_CFG)
+do
+    local cfg = getgenv and getgenv().AA_TRACKER_CFG
+    if type(cfg) == "table" then
+        if type(cfg.url) == "string" then WEBSITE_API_URL = cfg.url end
+        if WEBSITE_API_KEY == "" and type(cfg.key) == "string" then WEBSITE_API_KEY = cfg.key end
+        if WEBHOOK_URL == "" and type(cfg.webhook) == "string" then WEBHOOK_URL = cfg.webhook end
+        if type(cfg.raw_url) == "string" and cfg.raw_url ~= "" then GITHUB_RAW_URL = cfg.raw_url end
+        if GITHUB_OWNER == "" and type(cfg.gh_owner) == "string" then GITHUB_OWNER = cfg.gh_owner end
+        if GITHUB_REPO == "" and type(cfg.gh_repo) == "string" then GITHUB_REPO = cfg.gh_repo end
+        if type(cfg.gh_branch) == "string" and cfg.gh_branch ~= "" then GITHUB_BRANCH = cfg.gh_branch end
+        if type(cfg.gh_file) == "string" and cfg.gh_file ~= "" then GITHUB_FILE = cfg.gh_file end
+        if GITHUB_TOKEN == "" and type(cfg.gh_token) == "string" then GITHUB_TOKEN = cfg.gh_token end
+    end
+end
+
+-- ป้องกันการรันสคริปต์ซ้อนกันหลายรอบแล้วส่งข้อมูลเบิ้ล
+local RUN_ID = tostring(os.clock()) .. tostring(math.random(1000, 9999))
+if getgenv then
+    getgenv()._AA_WEBHOOK_RUN_ID = RUN_ID
+end
+
+local function is_current_instance()
+    if getgenv then
+        return getgenv()._AA_WEBHOOK_RUN_ID == RUN_ID
+    end
+    return true
+end
+
+-- ==========================================
+-- SERVICES & GAME MODULES
+-- ==========================================
+repeat task.wait(0.5) until game:IsLoaded()
+-- v3.8: ตอนรันเองหลังวาร์ป (loadstring) บาง Executor ไม่มีตัวแปร script ให้ → สร้างแทน (ตัวโหลดของเกมต้องใช้)
+local script = script or Instance.new("LocalScript")
+
+local Players = game:GetService("Players")
+local HttpService = game:GetService("HttpService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local LocalPlayer = Players.LocalPlayer
+
+local Loader = require(ReplicatedStorage:WaitForChild("src"):WaitForChild("Loader"))
+local GUIService = Loader.load_client_service(script, "GUIService")
+local Items = Loader.load_data(script, "Items")
+local Levels = Loader.load_data(script, "Levels")
+local Maps = Loader.load_data(script, "Maps")
+local Units = Loader.load_data(script, "Units")
+local WeatherData = nil
+pcall(function() WeatherData = Loader.load_data(script, "Weather") end)
+
+local ItemSellCore = nil
+pcall(function()
+    ItemSellCore = Loader.load_core_service(script, "ItemSellCore")
+end)
+
+local StatsServiceClient = nil
+pcall(function()
+    StatsServiceClient = Loader.load_client_service(script, "StatsServiceClient")
+end)
+
+-- โมดูลของเกมที่ใช้คำนวณเลเวล (ชื่อจริงจากไฟล์เกม)
+local LevelServiceCore, UnitServiceCore, UnitCollectionServiceClient = nil, nil, nil
+pcall(function() LevelServiceCore = Loader.load_core_service(script, "LevelServiceCore") end)
+pcall(function() UnitServiceCore = Loader.load_core_service(script, "UnitServiceCore") end)
+pcall(function() UnitCollectionServiceClient = Loader.load_client_service(script, "UnitCollectionServiceClient") end)
+local TraitServiceCore = nil
+pcall(function() TraitServiceCore = Loader.load_core_service(script, "TraitServiceCore") end)
+local TEAM_SLOTS = 6
+
+local http_request = (syn and syn.request)
+    or (http and http.request)
+    or http_request
+    or (fluxus and fluxus.request)
+    or request
+
+-- รอให้ Session และ Inventory โหลดเสร็จสมบูรณ์ (v3.12: รอนานเกิน 30 วิ แจ้งเตือนใน F9)
+local waited = 0
+while not (GUIService.session and GUIService.session.inventory and GUIService.session.inventory.inventory_profile_data) do
+    task.wait(0.5)
+    waited = waited + 0.5
+    if waited == 30 then warn("[AA Tracker] รอข้อมูลกระเป๋าของเกมนานผิดปกติ — ลองรันใหม่หลังเข้าเกมเสร็จ") end
+end
+if not http_request then warn("[AA Tracker] Executor นี้ไม่มีฟังก์ชัน request/http_request — ส่งข้อมูลเข้าเว็บไม่ได้") end
+
+-- ==========================================
+-- HELPER FUNCTIONS (ของเดิม)
+-- ==========================================
+local function get_item_display_name(item_id, unique_obj)
+    local info = Items[item_id]
+    local base_name = (info and info.name) or tostring(item_id)
+    local rarity = (info and info.rarity) and (" [" .. tostring(info.rarity) .. "]") or ""
+
+    if unique_obj and type(unique_obj._unique_item_data) == "table" then
+        local portal_data = unique_obj._unique_item_data._unique_portal_data
+        if portal_data and portal_data.portal_depth then
+            base_name = base_name .. " (Tier " .. tostring(portal_data.portal_depth) .. ")"
+        end
+    end
+
+    return base_name .. rarity
+end
+
+-- แปลงรหัส _resourceSummerPearls / Gems / Gold ให้เป็นชื่อไอเทมจริง
+local function resolve_resource_name(raw_stat_name)
+    local clean = tostring(raw_stat_name):gsub("^_resource", "")
+    local snake = clean:gsub("(%l)(%u)", "%1_%2"):lower()
+
+    if ItemSellCore and type(ItemSellCore.resource_display_name) == "function" then
+        local ok1, res1 = pcall(ItemSellCore.resource_display_name, clean)
+        if ok1 and type(res1) == "string" and res1 ~= "" and string.lower(res1) ~= "resource" then
+            return res1
+        end
+        local ok2, res2 = pcall(ItemSellCore.resource_display_name, snake)
+        if ok2 and type(res2) == "string" and res2 ~= "" and string.lower(res2) ~= "resource" then
+            return res2
+        end
+    end
+
+    local item_info = Items[clean] or Items[snake] or Items[string.lower(clean)]
+    if type(item_info) == "table" and item_info.name then
+        return item_info.name
+    end
+
+    local readable = clean:gsub("_", " "):gsub("(%l)(%u)", "%1 %2")
+    readable = readable:gsub("^%s+", ""):gsub("%s+$", "")
+    if readable == "" or string.lower(readable) == "resource" then
+        return nil
+    end
+    return readable
+end
+
+-- คัดกรองเฉพาะค่าเงินและไอเทมทรัพยากรจริง (ตัดเงิน Yen ในด่านและค่าดาเมจออก)
+local function is_valid_reward_stat(stat_name)
+    local name_str = tostring(stat_name)
+    local lower = string.lower(name_str)
+
+    if lower == "resource" then
+        return false
+    end
+    if string.find(lower, "damage", 1, true)
+        or string.find(lower, "kill", 1, true)
+        or string.find(lower, "xp", 1, true)
+        or string.find(lower, "exp", 1, true)
+        or string.find(lower, "target", 1, true)
+        or string.find(lower, "group", 1, true) then
+        return false
+    end
+    if string.sub(name_str, 1, 9) == "_resource" and #name_str > 9 then
+        return true
+    end
+    if lower == "gems" or lower == "gold" or lower == "coins" or lower == "pearls" then
+        return true
+    end
+    return false
+end
+
+local function get_stage_info()
+    if Loader.IsLobby then
+        return "Lobby", "อยู่ในล็อบบี้", "-", "-"
+    end
+
+    local level_data = Loader.LevelData or {}
+    local level_tbl = level_data.id and Levels[level_data.id]
+    local stage_name = level_data.name or (level_tbl and level_tbl.name) or "Unknown Stage"
+    local map_id = level_data.map or (level_tbl and level_tbl.map)
+    local map_name = (map_id and Maps[map_id] and Maps[map_id].name) or tostring(map_id or "Unknown Map")
+
+    if level_data._portal_depth then
+        stage_name = stage_name .. " (Tier " .. tostring(level_data._portal_depth) .. ")"
+    end
+
+    local wave_str = "-"
+    local wave_val = workspace:FindFirstChild("_wave_num")
+    if wave_val then
+        wave_str = tostring(wave_val.Value)
+    end
+
+    local diff_str = tostring(level_data._gamemode or "Normal")
+    local data_folder = workspace:FindFirstChild("_DATA")
+    if data_folder and data_folder:FindFirstChild("Difficulty") then
+        for _, v in ipairs(data_folder.Difficulty:GetChildren()) do
+            if v:IsA("StringValue") and v.Value ~= "" then
+                diff_str = v.Value
+                break
+            end
+        end
+    end
+
+    return map_name, stage_name, wave_str, diff_str
+end
+
+-- ดึงตารางยูนิตในคลัง: เกมเก็บไว้ที่ session.collection.collection_profile_data.owned_units (key = uuid)
+local function get_collection()
+    local col = GUIService.session.collection
+    local col_data = col and (col.collection_profile_data or col)
+    local units_tbl = col_data and (col_data.owned_units or col_data.units)
+    return col_data, units_tbl
+end
+
+-- เลเวลยูนิต: เกมเก็บเป็น xp แล้วคำนวณด้วย UnitServiceCore.calculate_level(unit_id, xp)
+local function unit_level(u)
+    if type(u) ~= "table" then return nil end
+    if UnitServiceCore and u.unit_id and tonumber(u.xp) then
+        local ok, lv = pcall(UnitServiceCore.calculate_level, u.unit_id, tonumber(u.xp))
+        if ok and tonumber(lv) then return tonumber(lv) end
+    end
+    return tonumber(u.level)
+end
+
+-- Trait ของยูนิต: เกมเก็บเป็น u.traits = { {trait = "...", tier = n}, ... }
+-- ชื่อที่แสดง (เช่น "Blitz II") และความหายาก ใช้ฟังก์ชันของเกม TraitServiceCore
+-- ไอคอน trait: เกมเก็บไว้ที่ Loader.get_assets_path().gui.TraitIcons[<trait id>] (เป็นรูปใน UI ของเกม)
+local TraitIcons = nil
+pcall(function() TraitIcons = Loader.get_assets_path().gui.TraitIcons end)
+
+local function trait_icon(trait_id)
+    if not TraitIcons then return nil end
+    local ok, img = pcall(function()
+        local obj = TraitIcons:FindFirstChild(tostring(trait_id))
+        if not obj then return nil end
+        if obj:IsA("ImageLabel") or obj:IsA("ImageButton") then return obj.Image end
+        local child = obj:FindFirstChildWhichIsA("ImageLabel", true) or obj:FindFirstChildWhichIsA("ImageButton", true)
+        return child and child.Image or nil
+    end)
+    if ok and type(img) == "string" and img ~= "" then return img end
+    return nil
+end
+
+local function unit_traits(u)
+    local out = {}
+    if type(u) ~= "table" or type(u.traits) ~= "table" then return out end
+    for _, t in pairs(u.traits) do
+        if type(t) == "table" and t.trait then
+            local name, rarity = tostring(t.trait), nil
+            if TraitServiceCore then
+                local ok, n = pcall(TraitServiceCore.get_trait_name, t.trait, t.tier)
+                if ok and type(n) == "string" and n ~= "" then name = n end
+                local ok2, r = pcall(TraitServiceCore.get_trait_rarity, t.trait, t.tier)
+                if ok2 and type(r) == "string" then rarity = r end
+            end
+            table.insert(out, { id = tostring(t.trait), name = name, rarity = rarity, icon = trait_icon(t.trait) })
+        end
+    end
+    return out
+end
+
+-- ถ่ายภาพรวมกระเป๋า + ยูนิต + ทรัพยากร/เหรียญอีเวนต์จริง
+local function take_snapshot()
+    local inv_data = GUIService.session.inventory.inventory_profile_data
+    local snap = { normal = {}, unique = {}, units = {}, currencies = {} }
+
+    for item_id, count in pairs(inv_data.normal_items or {}) do
+        snap.normal[item_id] = count
+    end
+
+    for _, u_item in pairs(inv_data.unique_items or {}) do
+        if u_item.uuid then
+            snap.unique[u_item.uuid] = {
+                item_id = u_item.item_id,
+                _unique_item_data = u_item._unique_item_data,
+            }
+        end
+    end
+
+    pcall(function()
+        local _, units_tbl = get_collection()
+        if type(units_tbl) == "table" then
+            for k, u in pairs(units_tbl) do
+                if type(u) == "table" and (u.uuid or k) then
+                    snap.units[u.uuid or tostring(k)] = u.unit_id or "Unknown"
+                end
+            end
+        end
+    end)
+
+    local stats_folder = LocalPlayer:FindFirstChild("_stats")
+    if stats_folder then
+        for _, obj in ipairs(stats_folder:GetChildren()) do
+            if (obj:IsA("IntValue") or obj:IsA("NumberValue")) and is_valid_reward_stat(obj.Name) then
+                local display_name = resolve_resource_name(obj.Name)
+                if display_name then
+                    snap.currencies[display_name] = obj.Value
+                end
+            end
+        end
+    end
+
+    pcall(function()
+        if StatsServiceClient and type(StatsServiceClient.stats) == "table" then
+            for stat_name, val_obj in pairs(StatsServiceClient.stats) do
+                if is_valid_reward_stat(stat_name) then
+                    local num = (typeof(val_obj) == "Instance" and (val_obj:IsA("IntValue") or val_obj:IsA("NumberValue"))) and val_obj.Value
+                        or (type(val_obj) == "number" and val_obj)
+                    local display_name = num and resolve_resource_name(stat_name)
+                    if display_name and snap.currencies[display_name] == nil then
+                        snap.currencies[display_name] = num
+                    end
+                end
+            end
+        end
+    end)
+
+    -- เพชร/Gold ค่าจริงของไอดี: เกมเก็บไว้ที่ LocalPlayer._stats.gem_amount / gold_amount
+    -- (ตัวเดียวกับที่เกมโชว์มุมจอ — ไฟล์เกม ResourceService: player._stats.gem_amount.Value)
+    -- ตั้งค่าเป็นอันดับสุดท้าย เพื่อให้ค่านี้ทับค่าที่อ่านได้จากที่อื่นเสมอ
+    local real_gems, real_gold = nil, nil
+    pcall(function()
+        local s = LocalPlayer:FindFirstChild("_stats")
+        local gem = s and s:FindFirstChild("gem_amount")
+        local gold = s and s:FindFirstChild("gold_amount")
+        real_gems = gem and tonumber(gem.Value)
+        real_gold = gold and tonumber(gold.Value)
+    end)
+    if real_gems == nil or real_gold == nil then
+        -- สำรอง: อ่านผ่าน StatsServiceClient ของเกม
+        pcall(function()
+            local stats = StatsServiceClient and StatsServiceClient.stats
+            if real_gems == nil and stats and stats.gem_amount then real_gems = tonumber(stats.gem_amount.Value) end
+            if real_gold == nil and stats and stats.gold_amount then real_gold = tonumber(stats.gold_amount.Value) end
+        end)
+    end
+    -- ลบชื่อที่ซ้ำความหมาย (เช่น "Gem", "gems") ไม่ให้ไปทับ แล้วใส่ค่าจริง
+    for k in pairs(snap.currencies) do
+        local l = string.lower(k)
+        if l == "gem" or l == "gems" or l == "gold" then snap.currencies[k] = nil end
+    end
+    if real_gems ~= nil then snap.currencies["Gems"] = real_gems end
+    if real_gold ~= nil then snap.currencies["Gold"] = real_gold end
+
+    return snap
+end
+
+-- คำนวณของที่ได้เพิ่มจริง: คืนค่าเป็นรายการ { name, amount, rarity } (ใช้ได้ทั้งเว็บและ Discord)
+local function calculate_drops(before_snap, after_snap)
+    local drops = {}
+
+    for item_id, new_count in pairs(after_snap.normal) do
+        local gained = new_count - (before_snap.normal[item_id] or 0)
+        if gained > 0 then
+            local info = Items[item_id]
+            table.insert(drops, {
+                name = (info and info.name) or tostring(item_id),
+                amount = gained,
+                rarity = info and info.rarity and tostring(info.rarity) or nil,
+                group = info and info.item_group and tostring(info.item_group) or nil, -- v3.5: หมวดไอเทมของเกม
+                label = get_item_display_name(item_id),
+            })
+        end
+    end
+
+    for uuid, u_data in pairs(after_snap.unique) do
+        if not before_snap.unique[uuid] then
+            local info = Items[u_data.item_id]
+            -- v3.4: Tier ของประตู (portal_depth) ส่งไปด้วย ให้เว็บแยกนับ Tier 1-12
+            local tier = nil
+            pcall(function()
+                local pd = u_data._unique_item_data and u_data._unique_item_data._unique_portal_data
+                tier = pd and tonumber(pd.portal_depth) or nil
+            end)
+            -- v3.5: Charm มี Tier อยู่ในข้อมูลไอเทม (Summer Charm T1-T4)
+            if not tier and info and tonumber(info.tier) then tier = tonumber(info.tier) end
+            table.insert(drops, {
+                name = (info and info.name) or tostring(u_data.item_id),
+                amount = 1,
+                rarity = info and info.rarity and tostring(info.rarity) or nil,
+                tier = tier,
+                group = info and info.item_group and tostring(info.item_group) or nil,
+                label = "[Unique] " .. get_item_display_name(u_data.item_id, u_data),
+            })
+        end
+    end
+
+    for uuid, unit_id in pairs(after_snap.units) do
+        if not before_snap.units[uuid] then
+            local u_info = Units[unit_id]
+            local u_name = (u_info and u_info.name) or tostring(unit_id)
+            local u_rar = u_info and u_info.rarity and tostring(u_info.rarity) or nil
+            table.insert(drops, {
+                name = u_name,
+                amount = 1,
+                rarity = u_rar,
+                group = "Units",
+                label = "[Unit] " .. u_name .. (u_rar and (" [" .. u_rar .. "]") or ""),
+            })
+        end
+    end
+
+    for curr_name, new_val in pairs(after_snap.currencies) do
+        local diff = new_val - (before_snap.currencies[curr_name] or 0)
+        if diff > 0 then
+            table.insert(drops, { name = curr_name, amount = math.floor(diff), label = curr_name, is_currency = true, group = "Currency" })
+        end
+    end
+
+    return drops
+end
+
+-- ==========================================
+-- ส่วนส่งเข้าเว็บแดชบอร์ด
+-- ==========================================
+
+-- เลเวลผู้เล่น: เกมเก็บ XP สะสมไว้ที่ _stats.player_xp แล้วคำนวณเลเวลด้วย LevelServiceCore
+-- ส่งเข้าเว็บเป็น XP ภายในเลเวลปัจจุบัน เช่น 487.9 / 597
+local function build_player()
+    local p = {
+        userId = tostring(LocalPlayer.UserId),
+        username = LocalPlayer.Name,
+        displayName = LocalPlayer.DisplayName,
+    }
+    pcall(function()
+        local stats = LocalPlayer:FindFirstChild("_stats")
+        local xp_obj = stats and stats:FindFirstChild("player_xp")
+        local total = xp_obj and tonumber(xp_obj.Value)
+        if not total or not LevelServiceCore then return end
+        local level = LevelServiceCore.calculate_level(LocalPlayer, total)
+        local floor_xp = LevelServiceCore.calculate_xp(LocalPlayer, level)
+        local next_xp = LevelServiceCore.calculate_xp(LocalPlayer, level + 1)
+        p.level = level
+        p.xp = math.floor((total - floor_xp) * 10 + 0.5) / 10
+        p.xpMax = math.floor((next_xp - floor_xp) * 10 + 0.5) / 10
+    end)
+    return p
+end
+
+-- แยกเพชร / Gold / สกุลเงินอีเวนต์ จากค่าเงินที่สคริปต์เดิมอ่านได้
+local function build_currencies(snap)
+    -- เพชร/Gold ใช้ชื่อตรงตัวเท่านั้น (ค่าจริงจาก _stats.gem_amount / gold_amount ที่ตั้งไว้ใน take_snapshot)
+    local out = { gems = snap.currencies["Gems"], gold = snap.currencies["Gold"] }
+    -- สกุลเงินอีเวนต์: เลือกตัวที่เป็นไข่มุก/ซัมเมอร์ก่อน ถ้าไม่มีใช้ตัวแรกที่ไม่ใช่เพชร/Gold (เรียงชื่อ ให้ผลเหมือนเดิมทุกครั้ง)
+    local names = {}
+    for name in pairs(snap.currencies) do
+        if name ~= "Gems" and name ~= "Gold" then table.insert(names, name) end
+    end
+    table.sort(names)
+    local pick = nil
+    for _, n in ipairs(names) do
+        local l = string.lower(n)
+        if string.find(l, "pearl", 1, true) or string.find(l, "summer", 1, true) then pick = n break end
+    end
+    pick = pick or names[1]
+    if pick then out.event = { name = pick, amount = snap.currencies[pick] } end
+    return out
+end
+
+-- จัดหมวดไอเทม Unique จากชนิดข้อมูลที่เกมแนบมา (_unique_portal_data, _unique_skin_data ฯลฯ)
+local function unique_category(info, u_item)
+    local data = type(u_item._unique_item_data) == "table" and u_item._unique_item_data or nil
+    if data then
+        if data._unique_portal_data then return "portals", data._unique_portal_data.portal_depth end
+        if data._unique_skin_data then return "skins" end
+        if data._unique_charm_data then return "Charm" end
+        if data._unique_relic_data then return "Relic" end
+        if data._unique_artifact_data then return "Artifact" end
+        if data._unique_rune_data then return "Rune" end
+    end
+    return "items"
+end
+
+local function build_inventory()
+    local inv_data = GUIService.session.inventory.inventory_profile_data
+    local inv = { units = {}, items = {}, skins = {}, portals = {} }
+
+    for item_id, count in pairs(inv_data.normal_items or {}) do
+        if count > 0 then
+            local info = Items[item_id]
+            table.insert(inv.items, {
+                id = tostring(item_id),
+                name = (info and info.name) or tostring(item_id),
+                rarity = info and info.rarity and tostring(info.rarity) or nil,
+                count = count,
+            })
+        end
+    end
+
+    for _, u_item in pairs(inv_data.unique_items or {}) do
+        local info = Items[u_item.item_id]
+        local cat, tier = unique_category(info, u_item)
+        inv[cat] = inv[cat] or {}
+        local entry = {
+            id = u_item.uuid and tostring(u_item.uuid) or nil,
+            name = (info and info.name) or tostring(u_item.item_id),
+            rarity = info and info.rarity and tostring(info.rarity) or nil,
+            tier = tier,
+        }
+        -- v3.6: รายละเอียดเพิ่มสำหรับหน้ากระเป๋าบนเว็บ
+        pcall(function()
+            local ud = type(u_item._unique_item_data) == "table" and u_item._unique_item_data or nil
+            if not ud then return end
+            if cat == "portals" then
+                local maxT = tonumber(ud._portal_max_tries) or (info and tonumber(info._portal_max_tries))
+                if maxT then entry.lives = math.max(0, maxT - (tonumber(ud._portal_tries) or 0)) end
+                local pd = ud._unique_portal_data
+                local rs = pd and tonumber(pd._portal_reward_scale)
+                if rs then entry.reward = math.floor(rs * 10 + 0.5) / 10 end
+            elseif cat == "Charm" then
+                local cd = type(ud._unique_charm_data) == "table" and ud._unique_charm_data or nil
+                entry.tier = info and tonumber(info.tier) or nil
+                if cd then
+                    entry.equipped = cd._e ~= nil or nil
+                    local buffs = {}
+                    for _, b in ipairs(cd._d or {}) do
+                        if type(b) == "table" and b._t and tonumber(b._d) then
+                            table.insert(buffs, { type = tostring(b._t), value = math.floor(tonumber(b._d) * 10000 + 0.5) / 10000 })
+                        end
+                    end
+                    entry.buffs = buffs
+                end
+            end
+        end)
+        table.insert(inv[cat], entry)
+    end
+
+    pcall(function()
+        local _, units_tbl = get_collection()
+        if type(units_tbl) == "table" then
+            for k, u in pairs(units_tbl) do
+                if type(u) == "table" then
+                    local u_info = Units[u.unit_id]
+                    table.insert(inv.units, {
+                        id = tostring(u.uuid or k),
+                        name = (u_info and u_info.name) or tostring(u.unit_id or "Unknown"),
+                        rarity = u_info and u_info.rarity and tostring(u_info.rarity) or nil,
+                        level = unit_level(u),
+                        traits = unit_traits(u),
+                        shiny = u.shiny == true or nil,
+                    })
+                end
+            end
+        end
+    end)
+
+    return inv
+end
+
+-- ทีมที่ใส่อยู่ ช่อง 1-6: ใช้ฟังก์ชันของเกม UnitCollectionServiceClient.get_unit_in_equipped_slot(ช่อง)
+-- (รองรับด่านที่เกมบังคับทีมชั่วคราวด้วย) ถ้าใช้ไม่ได้จะอ่านจาก equipped_units แทน
+local function build_team()
+    local team = {}
+    pcall(function()
+        local col_data, units_tbl = get_collection()
+        -- ช่องทีมในเกมเป็น "ข้อความ" "1".."6" (GameplaySettings.UNIT_SLOTS) ไม่ใช่ตัวเลข
+        for slot_num = 1, TEAM_SLOTS do
+            local slot = tostring(slot_num)
+            local u = nil
+            if UnitCollectionServiceClient and UnitCollectionServiceClient.get_unit_in_equipped_slot then
+                local ok, _, unit = pcall(UnitCollectionServiceClient.get_unit_in_equipped_slot, slot)
+                if ok then u = unit end
+            end
+            if not u and col_data and type(col_data.equipped_units) == "table" and type(units_tbl) == "table" then
+                local uuid = col_data.equipped_units[slot] or col_data.equipped_units[slot_num]
+                u = uuid and units_tbl[uuid]
+            end
+            if type(u) == "table" then
+                local u_info = Units[u.unit_id]
+                table.insert(team, {
+                    slot = slot_num, -- ช่องที่ใส่ในเกม (1-6)
+                    unitId = u.unit_id and tostring(u.unit_id) or nil,
+                    name = (u_info and u_info.name) or tostring(u.unit_id),
+                    level = unit_level(u),
+                    rarity = u_info and u_info.rarity and tostring(u_info.rarity) or nil,
+                    traits = unit_traits(u),
+                    shiny = u.shiny == true or nil,
+                })
+            end
+        end
+    end)
+    return team
+end
+
+-- รูปปกแมพ: เกมเก็บไว้ที่ Loader.get_assets_path().MapIcons[<รหัสแมพ>].main.Image (รูปเดียวกับหน้าเลือกด่าน)
+local MapIcons = nil
+pcall(function() MapIcons = Loader.get_assets_path().MapIcons end)
+
+local function current_map_image()
+    if Loader.IsLobby or not MapIcons then return nil end
+    local ok, img = pcall(function()
+        local level_data = Loader.LevelData or {}
+        local level_tbl = level_data.id and Levels[level_data.id]
+        local map_id = level_data._map_icon_id or level_data.map or (level_tbl and (level_tbl._map_icon_id or level_tbl.map))
+        local icon = map_id and MapIcons:FindFirstChild(tostring(map_id))
+        local main = icon and icon:FindFirstChild("main")
+        if main and (main:IsA("ImageLabel") or main:IsA("ImageButton")) then return main.Image end
+        local any = icon and icon:FindFirstChildWhichIsA("ImageLabel", true)
+        return any and any.Image or nil
+    end)
+    if ok and type(img) == "string" and img ~= "" then return img end
+    return nil
+end
+
+-- เวลาที่เริ่มด่านนี้ (ตั้งใหม่เมื่อกด Replay) ใช้บอกว่าเล่นมาแล้วกี่นาทีบนเว็บ (v2.1)
+local MATCH_STARTED_AT = os.time()
+
+-- บอสที่กำลังสู้: อ่านจากหลอดเลือดบอสบนจอ (PlayerGui.BossHealth) ความยาวหลอด = เลือดที่เหลือ 0-1
+local function boss_info()
+    local ok, name, frac = pcall(function()
+        local g = LocalPlayer.PlayerGui:FindFirstChild("BossHealth")
+        local holder = g and g.Enabled and g:FindFirstChild("HealthHolder")
+        if not holder then return nil end
+        for _, hb in ipairs(holder:GetChildren()) do
+            if hb.Name ~= "Configuration" then
+                local main = hb:FindFirstChild("Main")
+                local bar = main and main:FindFirstChild("Bar")
+                local front = bar and bar:FindFirstChild("healthbarFront")
+                if front then
+                    local nm = main:FindFirstChild("BossName")
+                    return (nm and nm.Text ~= "" and nm.Text) or "Boss", math.clamp(front.Size.X.Scale, 0, 1)
+                end
+            end
+        end
+        return nil
+    end)
+    if ok and frac then return name, frac end
+    return nil, nil
+end
+
+local function build_status()
+    if Loader.IsLobby then
+        return { state = "lobby", text = "อยู่ใน Lobby", game = "Anime Adventures" }
+    end
+    local map_name, stage_name = get_stage_info()
+    local st = {
+        state = "in_match",
+        text = "กำลังเล่น " .. map_name .. " - " .. stage_name,
+        game = "Anime Adventures",
+        image = (function() local ok, v = pcall(current_map_image) return ok and v or nil end)(),
+        elapsedSec = os.time() - MATCH_STARTED_AT,
+    }
+    pcall(function()
+        local w = workspace:FindFirstChild("_wave_num")
+        st.wave = w and tonumber(w.Value) or nil
+        -- จำนวน Wave ทั้งหมด: ด่านแบบไม่สิ้นสุดที่มีจุดจบ เช่น Summer Hunt = 50 (ข้อมูลด่านของเกม)
+        local level_data = Loader.LevelData or {}
+        local level_tbl = level_data.id and Levels[level_data.id]
+        st.maxWave = tonumber(level_data._override_infinite_bound_waves)
+            or (level_tbl and tonumber(level_tbl._override_infinite_bound_waves))
+            or nil
+    end)
+    -- บัฟ/สภาพด่านที่เกมโชว์ในด่าน (v2.2): สภาพอากาศ, บูสรางวัลจากยูนิต/สกิน, โบนัสปาร์ตี้, Tier พอร์ทัล
+    pcall(function()
+        local level_data = Loader.LevelData or {}
+        local w = WeatherData and level_data._weather and WeatherData[level_data._weather]
+        if w and level_data._weather ~= "clear" then
+            st.weather = { id = tostring(level_data._weather), name = w.name, desc = w.description, emoji = w.emoji }
+        end
+        if LevelServiceCore and LevelServiceCore.calculate_level_drop_increase then
+            local boost, info = LevelServiceCore.calculate_level_drop_increase(level_data, GUIService.session)
+            if tonumber(boost) and boost > 0 then
+                st.rewardBoost = math.floor(boost * 1000 + 0.5) / 1000
+                st.rewardBoostType = info and info._reward_type or nil
+            end
+        end
+        local data = workspace:FindFirstChild("_DATA")
+        local party = data and data:GetAttribute("party_bonus")
+        if tonumber(party) and party > 0 then st.partyBonus = math.floor(party * 1000 + 0.5) / 1000 end
+        if level_data._portal_depth then
+            st.portalTier = tonumber(level_data._portal_depth)
+            st.portalLanes = tonumber(level_data._portal_lanes)
+        end
+    end)
+    local boss_name, boss_hp = boss_info()
+    if boss_hp then
+        st.bossName = boss_name
+        st.bossHp = math.floor(boss_hp * 1000 + 0.5) / 1000
+    end
+    return st
+end
+
+-- Charm ที่ใส่อยู่ (v2.4): ไอเทม Charm ที่มี _unique_charm_data._e (ช่องที่ใส่) พร้อมบัฟ _d = { {_t = ชนิด, _d = ค่า} }
+-- ชนิดบัฟในเกม: unit_damage, reward_mul (+% ของรางวัลอีเวนต์), secret_mul (+% โอกาสดรอป Secret), summer_final_wave_special (xN รางวัลเวฟสุดท้าย)
+local function build_charms()
+    local out = {}
+    pcall(function()
+        local session = GUIService.session
+        local equipped = {}
+        local eq = session.profile_data and session.profile_data.equipped_charms
+        if type(eq) == "table" then
+            for slot, uuid in pairs(eq) do
+                if uuid then equipped[tostring(uuid)] = slot end
+            end
+        end
+        local inv_data = session.inventory.inventory_profile_data
+        for key, u in pairs(inv_data.unique_items or {}) do
+            local ud = type(u) == "table" and type(u._unique_item_data) == "table" and u._unique_item_data or nil
+            local cd = ud and type(ud._unique_charm_data) == "table" and ud._unique_charm_data or nil
+            local uuid = tostring(u.uuid or key)
+            local slot = cd and (cd._e or equipped[uuid])
+            if cd and slot ~= nil then
+                local info = Items[u.item_id]
+                local buffs = {}
+                for _, b in ipairs(cd._d or {}) do
+                    if type(b) == "table" and b._t and tonumber(b._d) then
+                        table.insert(buffs, { type = tostring(b._t), value = math.floor(tonumber(b._d) * 10000 + 0.5) / 10000 })
+                    end
+                end
+                table.insert(out, {
+                    name = (info and info.name) or tostring(u.item_id),
+                    rarity = info and info.rarity and tostring(info.rarity) or nil,
+                    tier = info and tonumber(info.tier) or nil, -- v3.4: Tier ของ Charm (ที่เกมโชว์เป็น [T3])
+                    slot = tonumber(slot),
+                    buffs = buffs,
+                })
+            end
+        end
+        table.sort(out, function(a, b) return (a.slot or 99) < (b.slot or 99) end)
+    end)
+    return out
+end
+
+-- ==========================================
+-- v3.9: ตัวสำรวจด่าน Dungeon (ชั่วคราว) — เก็บข้อมูลดิบไว้หาว่าเกมเก็บ "บัฟ/ดีบัฟที่เลือก" ไว้ตรงไหน
+-- ทำงานเฉพาะตอนอยู่ในด่าน Dungeon • ส่งไม่เกินนาทีละครั้ง • ไม่ยุ่งกับการเล่น
+-- ==========================================
+local PROBE_EVERY = 60
+local last_probe = 0
+local function dump(v, depth, seen, budget)
+    budget.n = budget.n - 1
+    if budget.n < 0 then return "…" end
+    local t = typeof(v)
+    if t == "string" then return #v > 120 and (string.sub(v, 1, 120) .. "…") or v end
+    if t == "number" or t == "boolean" then return v end
+    if t == "Instance" then return "<" .. v.ClassName .. ":" .. v:GetFullName() .. ">" end
+    if t ~= "table" then return "<" .. t .. ">" end
+    if seen[v] then return "<loop>" end
+    if depth <= 0 then return "<table>" end
+    seen[v] = true
+    local out, count = {}, 0
+    for k, val in pairs(v) do
+        count = count + 1
+        if count > 60 then out["…"] = "more"; break end
+        out[tostring(k)] = dump(val, depth - 1, seen, budget)
+    end
+    return out
+end
+local function is_dungeon_now()
+    if Loader.IsLobby then return false end
+    local ok, yes = pcall(function()
+        local map_name, stage_name = get_stage_info()
+        local level_data = Loader.LevelData or {}
+        local s = string.lower(tostring(map_name) .. " " .. tostring(stage_name) .. " " .. tostring(level_data._gamemode or "") .. " " .. tostring(level_data.id or ""))
+        return string.find(s, "dungeon", 1, true) ~= nil
+    end)
+    return ok and yes
+end
+local WANT = { "dungeon", "buff", "debuff", "curse", "bless", "modifier", "mutator", "boon", "perk", "relic", "key" }
+local function interesting(name)
+    local l = string.lower(tostring(name))
+    for _, w in ipairs(WANT) do if string.find(l, w, 1, true) then return true end end
+    return false
+end
+local function build_dungeon_probe()
+    if not is_dungeon_now() or (os.time() - last_probe) < PROBE_EVERY then return nil end
+    last_probe = os.time()
+    local budget = { n = 2500 }
+    local p = { v = SCRIPT_VERSION }
+    pcall(function() p.level_data = dump(Loader.LevelData, 3, {}, budget) end)
+    pcall(function()
+        local d = workspace:FindFirstChild("_DATA")
+        if d then
+            p.data_attrs = dump(d:GetAttributes(), 2, {}, budget)
+            local kids = {}
+            for _, c in ipairs(d:GetDescendants()) do
+                if #kids > 120 then break end
+                local ok, val = pcall(function() return c.Value end)
+                table.insert(kids, c:GetFullName() .. " = " .. (ok and tostring(val) or c.ClassName))
+            end
+            p.data_children = kids
+        end
+    end)
+    pcall(function()
+        local ws = {}
+        for _, c in ipairs(workspace:GetChildren()) do
+            if interesting(c.Name) or string.sub(c.Name, 1, 1) == "_" then
+                local attrs = c:GetAttributes()
+                table.insert(ws, c.Name .. " [" .. c.ClassName .. "] " .. HttpService:JSONEncode(dump(attrs, 1, {}, budget)))
+            end
+        end
+        p.workspace = ws
+    end)
+    pcall(function()
+        local guis = {}
+        for _, g in ipairs(LocalPlayer.PlayerGui:GetChildren()) do
+            if g:IsA("ScreenGui") and (interesting(g.Name) or g.Enabled) then
+                local texts = {}
+                if interesting(g.Name) then
+                    for _, d in ipairs(g:GetDescendants()) do
+                        if #texts > 40 then break end
+                        if d:IsA("TextLabel") and d.Text ~= "" then table.insert(texts, d.Name .. "=" .. d.Text) end
+                    end
+                end
+                guis[g.Name] = { enabled = g.Enabled, texts = texts }
+            end
+        end
+        p.gui = guis
+    end)
+    pcall(function()
+        local sess = GUIService.session
+        local keys, hits = {}, {}
+        for k, val in pairs(sess) do
+            table.insert(keys, tostring(k))
+            if interesting(k) then hits[tostring(k)] = dump(val, 3, {}, budget) end
+        end
+        p.session_keys = keys
+        p.session_hits = hits
+        local pd = sess.profile_data
+        if type(pd) == "table" then
+            local ph = {}
+            for k, val in pairs(pd) do if interesting(k) then ph[tostring(k)] = dump(val, 3, {}, budget) end end
+            p.profile_hits = ph
+        end
+    end)
+    pcall(function()
+        local mods = {}
+        for _, mod in ipairs({ "DungeonItems", "DungeonItemData", "Dungeon", "DungeonData", "Roguelike", "RoguelikeItems", "DungeonRelics", "DungeonCurses", "Curses", "Relics" }) do
+            local ok, d = pcall(function() return Loader.load_data(script, mod) end)
+            if ok and type(d) == "table" then
+                local sample, n = {}, 0
+                for k, v in pairs(d) do n = n + 1 if n <= 6 then sample[tostring(k)] = dump(v, 2, {}, budget) end end
+                mods[mod] = { count = n, sample = sample }
+            end
+        end
+        p.data_modules = mods
+    end)
+    pcall(function()
+        local lh = {}
+        for k, val in pairs(Loader) do if interesting(k) then lh[tostring(k)] = dump(val, 2, {}, budget) end end
+        p.loader_hits = lh
+    end)
+    local ok, json = pcall(function() return HttpService:JSONEncode(p) end)
+    if ok then print("[AA Tracker] ส่งข้อมูลสำรวจ Dungeon (" .. #json .. " ตัวอักษร)") return json end
+    return nil
+end
+
+-- v3.10: ข้อมูลดันเจี้ยนที่จัดรูปแล้ว (บัฟ/คำสาปที่เลือก, ชีวิต, เงิน, หีบ, จุดอ่อนธาตุ)
+-- อยู่ที่ profile_data.dungeon_data + Loader.LevelData._dungeon / _weak_against • ชื่อ/คำอธิบายลองหาจากข้อมูลไอเทมของเกม
+local DUNGEON_DATA_MODULES = { "DungeonItems", "DungeonItemData", "Dungeon", "DungeonData", "Roguelike", "RoguelikeItems", "DungeonRelics", "DungeonCurses", "Curses", "Relics" }
+local dungeon_db = nil
+local function dungeon_lookup(id)
+    if dungeon_db == nil then
+        dungeon_db = {}
+        for _, mod in ipairs(DUNGEON_DATA_MODULES) do
+            pcall(function()
+                local d = Loader.load_data(script, mod)
+                if type(d) == "table" then table.insert(dungeon_db, d) end
+            end)
+        end
+    end
+    for _, d in ipairs(dungeon_db) do
+        local e = d[id]
+        if type(e) == "table" then
+            local name = e.name or e.display_name or e.title
+            local desc = e.description or e.desc or e.text
+            return type(name) == "string" and name or nil, type(desc) == "string" and desc or nil
+        end
+    end
+    local info = Items[id]
+    if type(info) == "table" then return info.name, info.description end
+    return nil, nil
+end
+local function build_dungeon()
+    if Loader.IsLobby then return nil end
+    local level_data = Loader.LevelData or {}
+    local dg = level_data._dungeon
+    local pd = GUIService.session.profile_data
+    local dd = type(pd) == "table" and pd.dungeon_data or nil
+    -- v3.11: ส่งเฉพาะตอนอยู่ในด่าน Dungeon จริง (dungeon_data ในโปรไฟล์มีค้างอยู่ตลอดแม้เล่นด่านอื่น)
+    if type(dg) ~= "table" then return nil end
+    local out = {
+        depth = type(dg) == "table" and tonumber(dg.depth) or nil,
+        difficulty = level_data._difficulty and tostring(level_data._difficulty) or nil,
+        key = type(pd) == "table" and pd.selected_key and tostring(pd.selected_key) or nil,
+        items = {},
+        weak = {},
+    }
+    if type(dd) == "table" then
+        local sn = type(dd.selected_next) == "table" and dd.selected_next or nil
+        out.lives = sn and tonumber(sn.lives) or nil
+        local r = type(dd._resources) == "table" and dd._resources or {}
+        out.money = tonumber(r.money)
+        out.chests = tonumber(r.treasure)
+        out.goldChests = tonumber(r.treasure_gold)
+        for _, it in pairs(dd._items or {}) do
+            if type(it) == "table" and it.id then
+                local id = tostring(it.id)
+                local name, desc = dungeon_lookup(id)
+                table.insert(out.items, { id = id, name = name, desc = desc })
+            end
+        end
+    end
+    for _, w in pairs(level_data._weak_against or {}) do
+        if type(w) == "table" and w.damage_type then
+            table.insert(out.weak, { type = tostring(w.damage_type), amp = math.floor((tonumber(w.amplification) or 1) * 100 + 0.5) / 100 })
+        end
+    end
+    pcall(function()
+        local gm = workspace._DATA.GameModifiers
+        local c = gm:FindFirstChild("player_cost_scale")
+        if c and tonumber(c.Value) and c.Value ~= 1 then out.costScale = math.floor(c.Value * 100 + 0.5) / 100 end
+    end)
+    return out
+end
+
+local function website_enabled()
+    return WEBSITE_API_URL ~= ""
+        and WEBSITE_API_KEY ~= ""
+        and not string.find(WEBSITE_API_KEY, "ใส่_", 1, true)
+end
+
+-- คืนค่า: "ok" = ส่งสำเร็จ, "retry" = ส่งไม่ติดชั่วคราว (เน็ต/เว็บปิด) ควรลองใหม่, "drop" = เว็บปฏิเสธ (เช่นคีย์ผิด) ลองใหม่ก็ไม่ผ่าน
+local function send_website(match)
+    if not is_current_instance() or not website_enabled() or not http_request then return "drop" end
+
+    local ok_build, payload = pcall(function()
+        local snap = take_snapshot()
+        local p = {
+            scriptVersion = SCRIPT_VERSION,
+            player = build_player(),
+            status = build_status(),
+            currencies = build_currencies(snap),
+            inventory = build_inventory(),
+            teamMax = TEAM_SLOTS,
+            team = build_team(),
+            charms = build_charms(),
+        }
+        local okd, dun = pcall(build_dungeon)
+        if okd and dun then p.dungeon = dun end
+        local okp, probe = pcall(build_dungeon_probe)
+        if okp and probe then p.dungeonProbe = probe end
+        if match then p.match = match end
+        return HttpService:JSONEncode(p)
+    end)
+    if not ok_build then
+        warn("[Website] สร้างข้อมูลไม่สำเร็จ:", payload)
+        return "retry"
+    end
+
+    local ok, res = pcall(function()
+        return http_request({
+            Url = WEBSITE_API_URL,
+            Method = "POST",
+            Headers = {
+                ["Content-Type"] = "application/json",
+                ["x-api-key"] = WEBSITE_API_KEY,
+            },
+            Body = payload,
+        })
+    end)
+
+    if not ok or not res then
+        warn("[Website] ต่อเว็บไม่ได้:", tostring(res))
+        return "retry"
+    end
+    local code = tonumber(res.StatusCode) or 0
+    if code == 200 then
+        if match then print("[Website] ส่งผลแมตช์เข้าเว็บแล้ว") end
+        return "ok"
+    end
+    warn("[Website] เว็บตอบกลับ", code, res.Body)
+    if code == 401 then
+        warn("[Website] คีย์ใช้ไม่ได้: ใช้สคริปต์ล่าสุดจากแอดมิน (คีย์กลางของร้าน)")
+    end
+    -- 429 / 5xx / 0 = เว็บมีปัญหาชั่วคราว (เช่นลิงก์ Cloudflare ปิดอยู่) → ลองใหม่ได้
+    if code == 0 or code == 429 or code >= 500 then return "retry" end
+    return "drop"
+end
+
+-- ==========================================
+-- คิวผลแมตช์ที่ยังส่งไม่ติด (v1.8)
+-- ถ้าเน็ตหรือเว็บสะดุดตอนจบด่าน ผลรอบนั้นจะถูกเก็บไว้แล้วส่งซ้ำอัตโนมัติจนกว่าจะเข้าเว็บ
+-- เก็บลงไฟล์ของ Executor ด้วย (ถ้ารองรับ) จึงไม่หายตอนวาร์ปกลับ Lobby — เว็บไม่บันทึกซ้ำเพราะเช็ก id แมตช์
+-- ==========================================
+local PENDING_FILE = "aa_tracker_pending_" .. tostring(LocalPlayer.UserId) .. ".json"
+local PENDING_MAX = 30          -- เก็บค้างได้สูงสุดกี่แมตช์
+local PENDING_MAX_AGE = 2 * 24 * 60 * 60 -- แมตช์ที่ค้างนานเกิน 2 วันจะทิ้ง
+local RETRY_INTERVAL = 15       -- ลองส่งซ้ำทุกกี่วินาที
+local pending = {}
+
+local function save_pending()
+    if not writefile then return end
+    pcall(function() writefile(PENDING_FILE, HttpService:JSONEncode(pending)) end)
+end
+
+local function load_pending()
+    if not (readfile and isfile) then return end
+    pcall(function()
+        if not isfile(PENDING_FILE) then return end
+        local list = HttpService:JSONDecode(readfile(PENDING_FILE))
+        if type(list) ~= "table" then return end
+        local now = os.time()
+        for _, m in ipairs(list) do
+            if type(m) == "table" and m.id and (now - (tonumber(m.endedAt) or now)) <= PENDING_MAX_AGE then
+                table.insert(pending, m)
+            end
+        end
+    end)
+end
+
+local function queue_match(match)
+    for _, m in ipairs(pending) do
+        if m.id == match.id then return end
+    end
+    table.insert(pending, match)
+    while #pending > PENDING_MAX do table.remove(pending, 1) end
+    save_pending()
+    warn("[Website] ส่งผลแมตช์ไม่ติด เก็บไว้ส่งใหม่อัตโนมัติ (ค้างอยู่ " .. #pending .. " แมตช์)")
+end
+
+-- ข้อมูลที่ส่งเข้าเว็บจริง (ตัดช่องภายในอย่าง before/needs_drops ออก)
+local function match_payload(m)
+    return {
+        id = m.id, map = m.map, act = m.act, mode = m.mode, result = m.result, wave = m.wave,
+        image = m.image, durationSec = m.durationSec, rewards = m.rewards or {}, endedAt = m.endedAt,
+    }
+end
+
+-- ส่งแมตช์ที่ค้างทีละรายการ หยุดทันทีที่ส่งไม่ติด (ไว้ลองรอบหน้า)
+-- v3.3: แมตช์ที่ยังรอนับของดรอป (needs_drops) จะยังไม่ส่ง — รอให้นับเสร็จก่อน
+local function flush_pending()
+    while #pending > 0 and is_current_instance() do
+        if pending[1].needs_drops then return end
+        local result = send_website(match_payload(pending[1]))
+        if result == "retry" then return end
+        if result == "drop" then warn("[Website] เว็บไม่รับผลแมตช์ " .. tostring(pending[1].id) .. " ข้ามรายการนี้") end
+        table.remove(pending, 1)
+        save_pending()
+    end
+end
+
+-- v3.0: เก็บลงไฟล์ "ก่อน" ส่งทุกครั้ง — จบด่านแล้วเกมวาร์ปกลับ Lobby ทันที สคริปต์จะถูกหยุดกลางคัน
+-- ผลแมตช์ยังอยู่ในไฟล์ สคริปต์ที่รันใหม่หลังวาร์ปจะส่งต่อให้เอง (เว็บกันแมตช์ซ้ำด้วย id อยู่แล้ว)
+local function stash_match(match)
+    for i, m in ipairs(pending) do
+        if m.id == match.id then
+            pending[i] = match
+            save_pending()
+            return
+        end
+    end
+    table.insert(pending, match)
+    while #pending > PENDING_MAX do table.remove(pending, 1) end
+    save_pending()
+end
+
+local function send_match(match)
+    stash_match(match)
+    flush_pending()
+    if #pending > 0 and not pending[1].needs_drops then
+        warn("[Website] ส่งผลแมตช์ยังไม่ติด เก็บไว้ส่งใหม่อัตโนมัติ (ค้างอยู่ " .. #pending .. " แมตช์)")
+    end
+end
+
+-- v3.3: กระเป๋า "ก่อนเริ่มด่าน" แบบย่อ (เก็บลงไฟล์ได้) ไว้นับของดรอปทีหลัง
+local function compact_snapshot(snap)
+    local c = { normal = {}, unique = {}, units = {}, currencies = {} }
+    for k, v in pairs(snap.normal or {}) do c.normal[tostring(k)] = v end
+    for k in pairs(snap.unique or {}) do c.unique[tostring(k)] = true end
+    for k in pairs(snap.units or {}) do c.units[tostring(k)] = true end
+    for k, v in pairs(snap.currencies or {}) do c.currencies[tostring(k)] = v end
+    return c
+end
+
+local function drops_to_rewards(drops)
+    local rewards = {}
+    for _, d in ipairs(drops or {}) do
+        table.insert(rewards, { name = d.name, amount = d.amount, rarity = d.rarity, tier = d.tier, group = d.group })
+    end
+    return rewards
+end
+
+-- v3.3: แมตช์ที่ค้างนับของดรอป (เช่น สคริปต์อื่นพากลับ Lobby ทันทีตอนจบเกม) → นับต่อตอนสคริปต์รันใหม่
+-- ไอเทมเข้ากระเป๋าครบแล้วตอนอยู่ Lobby จึงนับได้ครบ
+local FINISH_MAX_AGE = 15 * 60 -- ค้างเกิน 15 นาที (อาจเล่นด่านอื่นไปแล้ว) = ส่งโดยไม่นับของ กันนับของปนกัน
+local function finish_pending_drops()
+    local changed = false
+    for _, m in ipairs(pending) do
+        if m.needs_drops then
+            local ok, drops = pcall(function()
+                if (os.time() - (tonumber(m.endedAt) or 0)) > FINISH_MAX_AGE or type(m.before) ~= "table" then return {} end
+                return calculate_drops(m.before, take_snapshot())
+            end)
+            m.rewards = drops_to_rewards(ok and drops or {})
+            m.needs_drops = nil
+            m.before = nil
+            changed = true
+            print("[AA Tracker] นับของดรอปของแมตช์ที่ค้าง (" .. tostring(m.map) .. ") ได้ " .. #m.rewards .. " รายการ")
+        end
+    end
+    if changed then save_pending() end
+    return changed
+end
+
+load_pending()
+-- v3.3: แมตช์ที่ค้างนับของดรอปจากรอบก่อน (โดนวาร์ปกลางคัน) — รอของเข้ากระเป๋า 4 วิ แล้วนับต่อ + ส่ง
+task.spawn(function()
+    local waiting = false
+    for _, m in ipairs(pending) do if m.needs_drops then waiting = true end end
+    if not waiting then return end
+    task.wait(4)
+    if not is_current_instance() then return end
+    if finish_pending_drops() then flush_pending() end
+end)
+
+-- ==========================================
+-- ส่งเข้า Discord Webhook (ของเดิม)
+-- ==========================================
+local function build_inventory_fields()
+    local inv_data = GUIService.session.inventory.inventory_profile_data
+    local lines = {}
+
+    local unique_grouped = {}
+    for _, u_item in pairs(inv_data.unique_items or {}) do
+        local display = "[Unique] " .. get_item_display_name(u_item.item_id, u_item)
+        unique_grouped[display] = (unique_grouped[display] or 0) + 1
+    end
+    for display, qty in pairs(unique_grouped) do
+        table.insert(lines, string.format("• %s `x%d`", display, qty))
+    end
+
+    local normal_list = {}
+    for item_id, count in pairs(inv_data.normal_items or {}) do
+        if count > 0 then
+            table.insert(normal_list, { name = get_item_display_name(item_id), count = count })
+        end
+    end
+    table.sort(normal_list, function(a, b) return a.count > b.count end)
+    for _, entry in ipairs(normal_list) do
+        table.insert(lines, string.format("• %s `x%d`", entry.name, entry.count))
+    end
+
+    if #lines == 0 then
+        return { { name = "🎒 ไอเทมทั้งหมดในกระเป๋า", value = "ไม่มีไอเทมในกระเป๋า", inline = false } }
+    end
+
+    local fields, current_chunk, part = {}, "", 1
+    for _, line in ipairs(lines) do
+        if #current_chunk + #line + 2 > 980 then
+            table.insert(fields, {
+                name = (part == 1) and "🎒 ไอเทมที่มีทั้งหมดในกระเป๋า" or ("🎒 ไอเทมที่มีทั้งหมด (ต่อ " .. part .. ")"),
+                value = current_chunk,
+                inline = false,
+            })
+            current_chunk = line
+            part = part + 1
+        else
+            current_chunk = (current_chunk == "") and line or (current_chunk .. "\n" .. line)
+        end
+    end
+    if current_chunk ~= "" then
+        table.insert(fields, {
+            name = (part == 1) and "🎒 ไอเทมที่มีทั้งหมดในกระเป๋า" or ("🎒 ไอเทมที่มีทั้งหมด (ต่อ " .. part .. ")"),
+            value = current_chunk,
+            inline = false,
+        })
+    end
+    return fields
+end
+
+-- v3.2: ผลจบด่านที่เกมส่งมาเอง (event "game_finished" → results_ui:show_results) { victory, waves }
+local GAME_RESULT = nil
+
+local function check_match_result()
+    if GAME_RESULT and GAME_RESULT.victory ~= nil then return GAME_RESULT.victory == true end
+    local detected = nil
+    pcall(function()
+        local results_gui = (GUIService.results_ui and GUIService.results_ui.screenGUI)
+            or LocalPlayer.PlayerGui:FindFirstChild("Results")
+            or LocalPlayer.PlayerGui:FindFirstChild("ResultsUI")
+        if results_gui then
+            -- เทียบเป็น "คำเต็ม" เท่านั้น (v1.8): เดิมคำว่า "Close" มีคำว่า lose และ "Window"/"Winter" มีคำว่า win อยู่ข้างใน
+            -- ทำให้รอบที่ชนะอาจถูกบันทึกเป็นแพ้
+            local function has_word(txt, words)
+                for _, w in ipairs(words) do
+                    if string.find(txt, "%f[%a]" .. w .. "%f[%A]") then return true end
+                end
+                return false
+            end
+            local WIN_WORDS = { "victory", "cleared", "win", "won" }
+            local LOSE_WORDS = { "defeat", "defeated", "failed", "lose", "lost" }
+            for _, desc in ipairs(results_gui:GetDescendants()) do
+                if desc:IsA("TextLabel") and desc.Visible then
+                    local txt = string.lower(desc.Text)
+                    if has_word(txt, WIN_WORDS) then
+                        detected = true
+                        break
+                    elseif has_word(txt, LOSE_WORDS) then
+                        detected = false
+                        break
+                    end
+                end
+            end
+        end
+    end)
+    if detected ~= nil then return detected end
+
+    -- v3.0: ด่านที่มีจำนวน Wave จำกัด (เช่น 50) ผ่านครบ = ชนะ
+    local reached_end = false
+    pcall(function()
+        local w = workspace:FindFirstChild("_wave_num")
+        local level_data = Loader.LevelData or {}
+        local level_tbl = level_data.id and Levels[level_data.id]
+        local max_wave = tonumber(level_data._override_infinite_bound_waves) or (level_tbl and tonumber(level_tbl._override_infinite_bound_waves))
+        if w and max_wave and tonumber(w.Value) and tonumber(w.Value) >= max_wave then reached_end = true end
+    end)
+    if reached_end then return true end
+
+    local is_win = false
+    pcall(function()
+        local bases = workspace:FindFirstChild("_BASES")
+        local hum = bases and bases:FindFirstChild("player") and bases.player.base.fake_unit:FindFirstChild("Humanoid")
+        if hum and hum.Health > 0 then is_win = true end
+    end)
+    return is_win
+end
+
+local function discord_enabled()
+    return WEBHOOK_URL ~= "" and not string.find(WEBHOOK_URL, "ใส่_URL", 1, true)
+end
+
+local function send_webhook(status_title, embed_color, drop_lines)
+    if not is_current_instance() or not discord_enabled() or not http_request then return end
+
+    local map_name, stage_name, wave_str, diff_str = get_stage_info()
+    local drops_text = (#drop_lines > 0) and table.concat(drop_lines, "\n") or "• ไม่มีไอเทมดรอปในรอบนี้"
+    if #drops_text > 1000 then
+        drops_text = string.sub(drops_text, 1, 995) .. "\n..."
+    end
+
+    local fields = {
+        { name = "👤 ผู้เล่น", value = string.format("%s (`@%s`)", LocalPlayer.DisplayName, LocalPlayer.Name), inline = true },
+        { name = "🏆 ผลการเล่น", value = status_title, inline = true },
+        { name = "🌊 เวฟที่ไปถึง", value = wave_str, inline = true },
+        { name = "🗺️ แมพ / ด่าน", value = string.format("%s - %s (%s)", map_name, stage_name, diff_str), inline = false },
+        { name = "🎁 ของที่ได้ / ดรอปในรอบนี้", value = drops_text, inline = false },
+    }
+    if SHOW_ALL_INVENTORY then
+        for _, f in ipairs(build_inventory_fields()) do table.insert(fields, f) end
+    end
+
+    local payload = {
+        username = "Game Tracker Webhook",
+        embeds = { {
+            title = "📊 รายงานผลการเล่น & ไอเทมในกระเป๋า",
+            color = embed_color,
+            fields = fields,
+            footer = { text = "เวลา: " .. os.date("%d/%m/%Y %H:%M:%S") },
+        } },
+    }
+
+    local success, err = pcall(function()
+        http_request({
+            Url = WEBHOOK_URL,
+            Method = "POST",
+            Headers = { ["Content-Type"] = "application/json" },
+            Body = HttpService:JSONEncode(payload),
+        })
+    end)
+    if not success then
+        warn("[Webhook] ส่งข้อมูลล้มเหลว:", err)
+    else
+        print("[Webhook] ส่งรายงานเรียบร้อยแล้ว!")
+    end
+end
+
+-- ==========================================
+-- เริ่มทำงาน
+-- ==========================================
+if not http_request then
+    warn("[AA Tracker] Executor ของคุณไม่รองรับ http_request")
+    return
+end
+if not website_enabled() and not discord_enabled() then
+    warn("[AA Tracker] ยังไม่ได้ใส่ WEBSITE_API_URL/WEBSITE_API_KEY หรือ WEBHOOK_URL")
+end
+
+-- ==========================================
+-- รันตัวเองใหม่หลังวาร์ป (v2.0)
+-- เกมย้ายเซิร์ฟเวอร์ทุกครั้งที่เข้าด่าน/กลับ Lobby ทำให้สคริปต์เดิมหยุด
+-- จึงฝากโค้ดสั้นๆ ไว้กับ Executor (queue_on_teleport) ให้รันหลังวาร์ป:
+--   1) โหลดสคริปต์ฉบับล่าสุดจากเว็บของเรา (/api/script ต้องใช้คีย์เดียวกับที่ส่งข้อมูล)
+--   2) ถ้าเว็บต่อไม่ได้ ใช้สำเนาที่เคยเก็บไว้ในเครื่อง (aa_tracker_cache.lua)
+-- Executor ที่ไม่มี queue_on_teleport: ใส่สคริปต์ไว้ในโฟลเดอร์ autoexec แทน
+-- ==========================================
+local queue_tp = queue_on_teleport
+    or queueonteleport
+    or (syn and syn.queue_on_teleport)
+    or (fluxus and fluxus.queue_on_teleport)
+
+local function github_private_enabled()
+    return GITHUB_OWNER ~= ""
+        and GITHUB_REPO ~= ""
+        and GITHUB_FILE ~= ""
+        and GITHUB_TOKEN ~= ""
+        and not string.find(GITHUB_TOKEN, "ใส่_", 1, true)
+end
+
+local function github_public_raw_url()
+    local cfg = getgenv and getgenv().AA_TRACKER_CFG
+    if type(cfg) == "table" and type(cfg.raw_url) == "string" and cfg.raw_url ~= "" then
+        return cfg.raw_url
+    end
+    if GITHUB_OWNER ~= "" and GITHUB_REPO ~= "" and GITHUB_FILE ~= "" then
+        local clean_path = GITHUB_FILE:gsub("^/+", ""):gsub(" ", "%%20")
+        return string.format("https://raw.githubusercontent.com/%s/%s/%s/%s", GITHUB_OWNER, GITHUB_REPO, GITHUB_BRANCH, clean_path)
+    end
+    if GITHUB_RAW_URL ~= "" then
+        return GITHUB_RAW_URL
+    end
+    return nil
+end
+
+local function setup_rerun()
+    local public_raw = github_public_raw_url()
+    if not AUTO_RERUN or (not github_private_enabled() and not public_raw and not website_enabled()) then return end
+    if not queue_tp then
+        warn("[AA Tracker] Executor นี้ไม่รองรับ queue_on_teleport — ใส่ตัวรันไว้ในโฟลเดอร์ autoexec เพื่อให้รันเองหลังวาร์ป")
+        return
+    end
+    local code
+    if github_private_enabled() then
+        local clean_path = GITHUB_FILE:gsub("^/+", ""):gsub(" ", "%%20")
+        local api_url = string.format("https://api.github.com/repos/%s/%s/contents/%s?ref=%s", GITHUB_OWNER, GITHUB_REPO, clean_path, GITHUB_BRANCH)
+        local raw_url = string.format("https://raw.githubusercontent.com/%s/%s/%s/%s", GITHUB_OWNER, GITHUB_REPO, GITHUB_BRANCH, clean_path)
+        code = string.format([==[
+if getgenv then
+    getgenv().AA_TRACKER_CFG = {
+        url = %q, key = %q, webhook = %q, raw_url = %q,
+        gh_owner = %q, gh_repo = %q, gh_branch = %q, gh_file = %q, gh_token = %q,
+    }
+end
+repeat task.wait(0.5) until game:IsLoaded()
+local req = (syn and syn.request) or (http and http.request) or http_request or (fluxus and fluxus.request) or request
+local src = nil
+local function try_fetch(target_url, accept_header)
+    local headers = {
+        ["Authorization"] = "Bearer " .. %q,
+        ["User-Agent"] = "AA-Tracker-Loader",
+    }
+    if accept_header then
+        headers["Accept"] = accept_header
+        headers["X-GitHub-Api-Version"] = "2022-11-28"
+    end
+    local ok, r = pcall(function()
+        return req({ Url = target_url, Method = "GET", Headers = headers })
+    end)
+    if ok and r and tonumber(r.StatusCode) == 200 and type(r.Body) == "string" and #r.Body > 1000 then
+        return r.Body
+    end
+    return nil
+end
+for attempt = 1, 4 do
+    src = try_fetch(%q, "application/vnd.github.raw+json") or try_fetch(%q, nil)
+    if src then break end
+    task.wait(3)
+end
+if src and writefile then pcall(writefile, "aa_tracker_cache.lua", src) end
+if not src and readfile and isfile then
+    pcall(function() if isfile("aa_tracker_cache.lua") then src = readfile("aa_tracker_cache.lua") end end)
+end
+if src then
+    local fn, lerr = loadstring(src)
+    if fn then
+        print("[AA Tracker] รันสคริปต์จาก GitHub Private Repo ต่ออัตโนมัติหลังวาร์ปแล้ว")
+        task.spawn(fn)
+    else
+        warn("[AA Tracker] สคริปต์ที่โหลดมาใช้งานไม่ได้:", lerr)
+    end
+else
+    warn("[AA Tracker] โหลดสคริปต์จาก GitHub หลังวาร์ปไม่สำเร็จ (และยังไม่มีสำเนาในเครื่อง)")
+end
+]==], WEBSITE_API_URL, WEBSITE_API_KEY, WEBHOOK_URL, GITHUB_RAW_URL, GITHUB_OWNER, GITHUB_REPO, GITHUB_BRANCH, GITHUB_FILE, GITHUB_TOKEN, GITHUB_TOKEN, api_url, raw_url)
+    elseif public_raw then
+        code = string.format([==[
+if getgenv then
+    getgenv().AA_TRACKER_CFG = {
+        url = %q, key = %q, webhook = %q, raw_url = %q,
+        gh_owner = %q, gh_repo = %q, gh_branch = %q, gh_file = %q,
+    }
+end
+repeat task.wait(0.5) until game:IsLoaded()
+local req = (syn and syn.request) or (http and http.request) or http_request or (fluxus and fluxus.request) or request
+local src = nil
+local function try_fetch(target_url)
+    if req then
+        local ok, r = pcall(function()
+            return req({ Url = target_url, Method = "GET", Headers = { ["User-Agent"] = "AA-Tracker-Loader" } })
+        end)
+        if ok and r and tonumber(r.StatusCode) == 200 and type(r.Body) == "string" and #r.Body > 1000 then
+            return r.Body
+        end
+    end
+    local ok2, body = pcall(function()
+        return game:HttpGet(target_url)
+    end)
+    if ok2 and type(body) == "string" and #body > 1000 then
+        return body
+    end
+    return nil
+end
+for attempt = 1, 4 do
+    src = try_fetch(%q)
+    if src then break end
+    task.wait(3)
+end
+if src and writefile then pcall(writefile, "aa_tracker_cache.lua", src) end
+if not src and readfile and isfile then
+    pcall(function() if isfile("aa_tracker_cache.lua") then src = readfile("aa_tracker_cache.lua") end end)
+end
+if src then
+    local fn, lerr = loadstring(src)
+    if fn then
+        print("[AA Tracker] รันสคริปต์จาก GitHub Raw ต่ออัตโนมัติหลังวาร์ปแล้ว")
+        task.spawn(fn)
+    else
+        warn("[AA Tracker] สคริปต์ที่โหลดมาใช้งานไม่ได้:", lerr)
+    end
+else
+    warn("[AA Tracker] โหลดสคริปต์จาก GitHub Raw หลังวาร์ปไม่สำเร็จ (และยังไม่มีสำเนาในเครื่อง)")
+end
+]==], WEBSITE_API_URL, WEBSITE_API_KEY, WEBHOOK_URL, public_raw, GITHUB_OWNER, GITHUB_REPO, GITHUB_BRANCH, GITHUB_FILE, public_raw)
+    else
+        local script_url = WEBSITE_API_URL:gsub("/api/sync/?$", "/api/script")
+        code = string.format([==[
+if getgenv then getgenv().AA_TRACKER_CFG = { url = %q, key = %q, webhook = %q } end
+repeat task.wait(0.5) until game:IsLoaded()
+local req = (syn and syn.request) or (http and http.request) or http_request or (fluxus and fluxus.request) or request
+local src = nil
+-- v3.8: ลองโหลดสคริปต์ล่าสุดจากเว็บสูงสุด 4 ครั้ง (เน็ตสะดุดตอนเพิ่งวาร์ปบ่อย)
+for attempt = 1, 4 do
+    pcall(function()
+        local r = req({ Url = %q, Method = "GET", Headers = { ["x-api-key"] = %q } })
+        if r and r.StatusCode == 200 and type(r.Body) == "string" and #r.Body > 1000 then src = r.Body end
+    end)
+    if src then break end
+    task.wait(3)
+end
+if src and writefile then pcall(writefile, "aa_tracker_cache.lua", src) end
+if not src and readfile and isfile then
+    pcall(function() if isfile("aa_tracker_cache.lua") then src = readfile("aa_tracker_cache.lua") end end)
+end
+if src then
+    local fn, lerr = loadstring(src)
+    if fn then
+        print("[AA Tracker] รันสคริปต์ต่ออัตโนมัติหลังวาร์ปแล้ว")
+        task.spawn(fn)
+    else
+        warn("[AA Tracker] สคริปต์ที่โหลดมาใช้งานไม่ได้:", lerr)
+    end
+else
+    warn("[AA Tracker] โหลดสคริปต์หลังวาร์ปไม่สำเร็จ (เว็บปิดอยู่ และยังไม่มีสำเนาในเครื่อง)")
+end
+]==], WEBSITE_API_URL, WEBSITE_API_KEY, WEBHOOK_URL, script_url, WEBSITE_API_KEY)
+    end
+    local ok, err = pcall(queue_tp, code)
+    if ok then
+        print("[AA Tracker] ตั้งค่ารันตัวเองใหม่หลังวาร์ปแล้ว")
+    else
+        warn("[AA Tracker] ตั้งค่ารันใหม่หลังวาร์ปไม่สำเร็จ:", err)
+    end
+end
+setup_rerun()
+
+if TEST_ON_EXECUTE then
+    send_webhook("🧪 ทดสอบระบบ Webhook", 0x3498DB, { "• นี่คือข้อความทดสอบการดึงข้อมูลกระเป๋า" })
+end
+
+-- ส่งข้อมูลสดเข้าเว็บทุก SYNC_INTERVAL วินาที (ทำงานทั้งใน Lobby และในด่าน)
+if website_enabled() then
+    task.spawn(function()
+        print("[Website] เริ่มส่งข้อมูลเข้าเว็บทุก " .. SYNC_INTERVAL .. " วินาที → " .. WEBSITE_API_URL)
+        while is_current_instance() do
+            send_website(nil)
+            task.wait(SYNC_INTERVAL)
+        end
+    end)
+    -- ลองส่งผลแมตช์ที่ค้างอยู่ซ้ำเรื่อยๆ
+    task.spawn(function()
+        if #pending > 0 then print("[Website] มีผลแมตช์ค้างส่ง " .. #pending .. " แมตช์ กำลังส่งใหม่") end
+        while is_current_instance() do
+            if #pending > 0 then flush_pending() end
+            task.wait(RETRY_INTERVAL)
+        end
+    end)
+end
+
+if Loader.IsLobby then
+    print("[AA Tracker] อยู่ใน Lobby — ส่งข้อมูลสดเข้าเว็บต่อไป และรอเข้าด่านเพื่อบันทึกผลแมตช์")
+    return
+end
+
+local before_snapshot = take_snapshot()
+local match_start = os.time()
+MATCH_STARTED_AT = match_start
+local webhook_sent = false -- เจอว่าจบด่านแล้ว
+local current_match_id = nil -- id ของแมตช์ที่เก็บลงไฟล์แล้ว (รอนับของ)
+
+-- เก็บผลแมตช์ลงไฟล์ทันที (ไม่มีจังหวะรอ) — ถ้าเกมวาร์ปตอนนี้ ผลไม่หาย แค่นับของต่อทีหลัง
+local function stash_now()
+    if current_match_id then return end
+    local okw, is_win = pcall(check_match_result)
+    if not okw then warn("[AA Tracker] อ่านผลแพ้/ชนะไม่ได้:", is_win); is_win = false end
+    local oks, map_name, stage_name, wave_str, diff_str = pcall(get_stage_info)
+    if not oks then
+        warn("[AA Tracker] อ่านชื่อด่านไม่ได้:", map_name)
+        map_name, stage_name, wave_str, diff_str = "ไม่ทราบด่าน", "", "-", "-"
+    end
+    local okb, before = pcall(compact_snapshot, before_snapshot)
+    local id = tostring(LocalPlayer.UserId) .. "-" .. tostring(match_start)
+    stash_match({
+        id = id,
+        map = map_name,
+        act = stage_name,
+        mode = diff_str,
+        result = is_win and "win" or "lose",
+        wave = (GAME_RESULT and tonumber(GAME_RESULT.waves)) or tonumber(wave_str),
+        image = (function() local ok, v = pcall(current_map_image) return ok and v or nil end)(),
+        durationSec = os.time() - match_start,
+        rewards = {},
+        endedAt = os.time(),
+        needs_drops = true,
+        before = okb and before or nil,
+    })
+    current_match_id = id
+    print("[AA Tracker] จบแมตช์:", map_name, is_win and "ชนะ" or "แพ้", "• Wave", tostring((GAME_RESULT and GAME_RESULT.waves) or wave_str), "— เก็บผลไว้แล้ว กำลังรอของเข้ากระเป๋า")
+end
+
+-- รอให้ของรางวัลเข้ากระเป๋า แล้วนับของดรอป + ส่งเข้าเว็บ (ถ้าโดนวาร์ปกลางคัน สคริปต์รอบหน้านับต่อให้)
+local function finish_and_send()
+    task.wait(3)
+    if not is_current_instance() then return end
+    local id = current_match_id
+    local m = nil
+    for _, x in ipairs(pending) do if x.id == id then m = x end end
+    if not m or not m.needs_drops then return end
+    local okd, drops = pcall(function() return calculate_drops(before_snapshot, take_snapshot()) end)
+    if not okd then warn("[AA Tracker] คำนวณของดรอปไม่ได้:", drops); drops = {} end
+    m.rewards = drops_to_rewards(drops)
+    m.needs_drops = nil
+    m.before = nil
+    -- Discord (ถ้าตั้งไว้)
+    local lines = {}
+    for _, d in ipairs(drops) do
+        if d.is_currency then
+            table.insert(lines, string.format("• **%s** `+%s`", d.label, tostring(d.amount)))
+        else
+            table.insert(lines, string.format("• **%s** `x%d`", d.label, d.amount))
+        end
+    end
+    local win = m.result == "win"
+    local okh, herr = pcall(send_webhook, win and "✅ **ชนะ (VICTORY)**" or "❌ **แพ้ (DEFEAT)**", win and 0x00FF7F or 0xFF3B3B, lines)
+    if not okh then warn("[AA Tracker] ส่ง Discord ไม่สำเร็จ (ยังส่งเข้าเว็บต่อ):", herr) end
+    print("[AA Tracker] ของดรอปตานี้", #m.rewards, "รายการ → ส่งเข้าเว็บ")
+    send_match(m)
+end
+
+-- reason: "results" = เกมแจ้งจบด่าน/หน้าสรุปผลขึ้น, "teleport" = กำลังวาร์ปออก (เช่นสคริปต์อื่นพากลับ Lobby)
+local function on_match_finished(reason)
+    if not is_current_instance() then return end
+    if not current_match_id then
+        local ok, err = pcall(stash_now)
+        if not ok then warn("[AA Tracker] เก็บผลแมตช์ไม่สำเร็จ:", err) end
+    end
+    if reason == "teleport" or webhook_sent then return end
+    webhook_sent = true
+    task.spawn(finish_and_send)
+end
+
+-- v3.2: ดักตอนเกมแจ้ง "จบด่าน" (รู้แพ้/ชนะ + จำนวน Wave ที่ผ่านจากเกมโดยตรง ไม่ต้องเดาจากข้อความบนจอ)
+-- ตัวดักติดครั้งเดียวต่อเซิร์ฟเวอร์ แล้วเรียก handler ล่าสุดผ่าน getgenv (สคริปต์รันซ้ำก็ไม่ดักซ้อน)
+local function on_game_results(data)
+    if not is_current_instance() or type(data) ~= "table" then return end
+    GAME_RESULT = {
+        victory = data.victory == true,
+        waves = type(data.stats) == "table" and tonumber(data.stats.waves_completed) or nil,
+    }
+    print("[AA Tracker] เกมแจ้งจบด่าน:", GAME_RESULT.victory and "ชนะ" or "แพ้", "• Wave", tostring(GAME_RESULT.waves))
+    on_match_finished("results")
+end
+if getgenv then getgenv()._AA_ON_RESULTS = on_game_results end
+task.spawn(function()
+    for _ = 1, 120 do
+        if not is_current_instance() then return end
+        local ui = GUIService.results_ui
+        if type(ui) == "table" and type(ui.show_results) == "function" then
+            if not rawget(ui, "_aa_hooked") then
+                local orig = ui.show_results
+                ui.show_results = function(self, data, ...)
+                    pcall(function()
+                        local h = (getgenv and getgenv()._AA_ON_RESULTS) or on_game_results
+                        task.spawn(h, data)
+                    end)
+                    return orig(self, data, ...)
+                end
+                rawset(ui, "_aa_hooked", true)
+                print("[AA Tracker] ดักหน้าสรุปผลของเกมแล้ว")
+            end
+            return
+        end
+        task.wait(1)
+    end
+    warn("[AA Tracker] หา results_ui ของเกมไม่เจอ — ใช้วิธีดูหน้าจอแทน")
+end)
+
+-- v3.0: จับตอนเกมวาร์ป (จบด่านแล้วกลับ Lobby อัตโนมัติ) — เกิดก่อนสคริปต์ถูกหยุด
+pcall(function()
+    LocalPlayer.OnTeleport:Connect(function(state)
+        if state == Enum.TeleportState.Started or state == Enum.TeleportState.InProgress then
+            on_match_finished("teleport")
+        end
+    end)
+end)
+
+-- v3.3: ดูเฉพาะหน้าสรุปผลจริงของเกม (เดิมเดาจากชื่อ/ข้อความบนจอ ทำให้จับผิดตอนจบแต่ละ Wave)
+local function find_end_gui()
+    local known = (GUIService.results_ui and GUIService.results_ui.screenGUI)
+        or LocalPlayer.PlayerGui:FindFirstChild("Results")
+        or LocalPlayer.PlayerGui:FindFirstChild("ResultsUI")
+    if known and known.Enabled then return known end
+    return nil
+end
+
+task.spawn(function()
+    local results_gui = (GUIService.results_ui and GUIService.results_ui.screenGUI)
+        or LocalPlayer.PlayerGui:WaitForChild("Results", 15)
+        or LocalPlayer.PlayerGui:FindFirstChild("ResultsUI")
+
+    if results_gui and is_current_instance() then
+        local conn
+        conn = results_gui:GetPropertyChangedSignal("Enabled"):Connect(function()
+            if not is_current_instance() then
+                conn:Disconnect()
+                return
+            end
+            if results_gui.Enabled then
+                on_match_finished("results")
+            else
+                -- เริ่มรอบใหม่ (เช่นกด Replay)
+                task.wait(1)
+                before_snapshot = take_snapshot()
+                match_start = os.time()
+                MATCH_STARTED_AT = match_start
+                webhook_sent = false
+                current_match_id = nil
+                GAME_RESULT = nil
+            end
+        end)
+        if results_gui.Enabled then
+            on_match_finished("results")
+        end
+    end
+end)
+
+task.spawn(function()
+    while is_current_instance() do
+        task.wait(1)
+        if not webhook_sent then
+            local ok, g = pcall(find_end_gui)
+            if ok and g then
+                print("[AA Tracker] เจอหน้าจบด่าน:", g.Name)
+                on_match_finished("results")
+            end
+        end
+    end
+end)
