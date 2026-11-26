@@ -2,42 +2,26 @@
 -- AA Tracker: ส่งข้อมูลเข้า "เว็บแดชบอร์ด" + Discord Webhook (ใช้อย่างใดอย่างหนึ่งหรือทั้งคู่ก็ได้)
 -- ดัดแปลงจากสคริปต์ Webhook เดิม: ใช้วิธีอ่านข้อมูลเกมแบบเดิมทั้งหมด แล้วเพิ่มการส่งเข้าเว็บ
 -- ==========================================
-local WEBHOOK_URL = ""                                      -- Discord Webhook (ปล่อยว่าง "" แล้วส่งผ่าน AA_TRACKER_CFG ได้)
+local WEBHOOK_URL = ""                                      -- Discord Webhook (ปล่อยว่าง "" ถ้าไม่ใช้)
 local WEBSITE_API_URL = "https://waguri-shop.online/api/sync"    -- ปล่อยว่าง "" ได้ถ้ายังไม่มีเว็บ
--- ⚠ ไฟล์นี้เหมาะสำหรับอัปขึ้น GitHub Public (ไม่ใส่คีย์ในไฟล์) — ส่งคีย์/Webhook เข้ามาทาง getgenv().AA_TRACKER_CFG ก่อนเรียก loadstring
-local WEBSITE_API_KEY = ""                                  -- รับค่าจาก getgenv().AA_TRACKER_CFG.key (ไม่ฝังคีย์ในไฟล์)
+-- ⚠ ไฟล์นี้เป็นต้นฉบับที่อัปขึ้น GitHub/เว็บ (ไม่มีคีย์) — ไฟล์ที่ใช้รันจริงคือ roblox/my-script.lua
+--   สร้างใหม่ได้ด้วย: npm run make-script -- https://ลิงก์เว็บของคุณ
+local WEBSITE_API_KEY = "" -- รับคีย์จาก getgenv().AA_TRACKER_CFG.key ตอนรัน
 local SYNC_INTERVAL = 5                                     -- ส่งข้อมูลสดเข้าเว็บทุกกี่วินาที
 local SHOW_ALL_INVENTORY = true        -- (Discord) true = แสดงไอเทมทั้งหมดในกระเป๋า
 local TEST_ON_EXECUTE = false          -- (Discord) true = ส่งข้อความทดสอบทันทีที่รัน
 local AUTO_RERUN = true               -- true = หลังวาร์ปเข้าด่าน/กลับ Lobby ให้สคริปต์รันตัวเองใหม่อัตโนมัติ (v2.0)
-local SCRIPT_VERSION = "aa-webhook-3.12"
-
--- ลิงก์ Raw สำหรับโหลดตัวเองใหม่หลังวาร์ป (กรณีใช้ Repo Public กับ loadstring(game:HttpGet(...)))
--- แก้ให้ตรงกับลิงก์ raw.githubusercontent.com ของคุณ หรือส่งทับผ่าน getgenv().AA_TRACKER_CFG.raw_url
-local GITHUB_RAW_URL = "https://raw.githubusercontent.com/france7556-glitch/aa-tracker/main/webhook.txt"
-
--- ค่า GitHub Repo (กรณีใช้ Private Repo ผ่าน loader.lua หรือระบุแยกเป็น Owner/Repo/File)
-local GITHUB_OWNER = ""
-local GITHUB_REPO = ""
-local GITHUB_BRANCH = "main"
-local GITHUB_FILE = "webhook.txt"
-local GITHUB_TOKEN = ""
-
+local SCRIPT_VERSION = "aa-webhook-3.13"
 print("[AA Tracker] เริ่มทำงาน " .. SCRIPT_VERSION .. " — ถ้าเห็นข้อความนี้แปลว่าสคริปต์รันได้")
 
--- ค่าที่ส่งต่อมาจากผู้ใช้ก่อน loadstring(...) หรือจากรอบก่อนวาร์ป (AA_TRACKER_CFG)
+-- ค่าที่ส่งต่อมาจากรอบก่อนวาร์ป (ตอนสคริปต์รันตัวเองใหม่หลังวาร์ป) จะทับค่าด้านบน
 do
-    local cfg = getgenv and getgenv().AA_TRACKER_CFG
+    local cfg = (getgenv and getgenv().AA_TRACKER_CFG) or (_G and _G.AA_TRACKER_CFG)
     if type(cfg) == "table" then
-        if type(cfg.url) == "string" then WEBSITE_API_URL = cfg.url end
-        if WEBSITE_API_KEY == "" and type(cfg.key) == "string" then WEBSITE_API_KEY = cfg.key end
-        if WEBHOOK_URL == "" and type(cfg.webhook) == "string" then WEBHOOK_URL = cfg.webhook end
-        if type(cfg.raw_url) == "string" and cfg.raw_url ~= "" then GITHUB_RAW_URL = cfg.raw_url end
-        if GITHUB_OWNER == "" and type(cfg.gh_owner) == "string" then GITHUB_OWNER = cfg.gh_owner end
-        if GITHUB_REPO == "" and type(cfg.gh_repo) == "string" then GITHUB_REPO = cfg.gh_repo end
-        if type(cfg.gh_branch) == "string" and cfg.gh_branch ~= "" then GITHUB_BRANCH = cfg.gh_branch end
-        if type(cfg.gh_file) == "string" and cfg.gh_file ~= "" then GITHUB_FILE = cfg.gh_file end
-        if GITHUB_TOKEN == "" and type(cfg.gh_token) == "string" then GITHUB_TOKEN = cfg.gh_token end
+        -- v3.7: ใช้ค่าจาก AA_TRACKER_CFG "เฉพาะช่องที่ว่าง" (รองรับการส่ง key ตอนรัน และตอนรันเองหลังวาร์ป)
+        if WEBSITE_API_URL == "" and type(cfg.url) == "string" and cfg.url ~= "" then WEBSITE_API_URL = cfg.url end
+        if WEBSITE_API_KEY == "" and type(cfg.key) == "string" and cfg.key ~= "" then WEBSITE_API_KEY = cfg.key end
+        if WEBHOOK_URL == "" and type(cfg.webhook) == "string" and cfg.webhook ~= "" then WEBHOOK_URL = cfg.webhook end
     end
 end
 
@@ -483,6 +467,125 @@ local function unique_category(info, u_item)
     return "items"
 end
 
+-- v3.13: รายละเอียดในประตู (จำนวนทาง + บัฟ/ดีบัฟ) — ชื่อช่องข้อมูลของเกมไม่ตายตัว จึงค้นจากชื่อคีย์
+local PORTAL_MOD_MODULES = { "Modifiers", "PortalModifiers", "LevelModifiers", "Challenges", "ChallengeData", "Mutators", "PortalChallenges", "Weather" }
+local portal_db = nil
+local function portal_lookup(id)
+    if portal_db == nil then
+        portal_db = {}
+        for _, mod in ipairs(PORTAL_MOD_MODULES) do
+            pcall(function()
+                local d = Loader.load_data(script, mod)
+                if type(d) == "table" then table.insert(portal_db, d) end
+            end)
+        end
+    end
+    for _, d in ipairs(portal_db) do
+        local e = d[id]
+        if type(e) == "table" then
+            local name = e.name or e.display_name or e.title
+            local desc = e.description or e.desc or e.text
+            local good = e.positive or e.is_positive or e.is_buff or e.buff
+            local kind = nil
+            if good == true then kind = "buff" elseif good == false then kind = "debuff" end
+            if type(e.type) == "string" then
+                local t = string.lower(e.type)
+                if string.find(t, "debuff", 1, true) or string.find(t, "neg", 1, true) or string.find(t, "curse", 1, true) then kind = "debuff"
+                elseif string.find(t, "buff", 1, true) or string.find(t, "pos", 1, true) or string.find(t, "bless", 1, true) then kind = "buff" end
+            end
+            return type(name) == "string" and name or nil, type(desc) == "string" and desc or nil, kind
+        end
+    end
+    local info = Items[id]
+    if type(info) == "table" then return info.name, info.description, nil end
+    return nil, nil, nil
+end
+local MOD_KEYS = { "modifier", "challenge", "buff", "debuff", "curse", "bless", "mutator", "weather", "boon" }
+local function portal_details(ud, info)
+    local lanes, mods, seen = nil, {}, {}
+    local function kind_of(key)
+        local k = string.lower(key)
+        if string.find(k, "debuff", 1, true) or string.find(k, "curse", 1, true) or string.find(k, "challenge", 1, true) then return "debuff" end
+        if string.find(k, "buff", 1, true) or string.find(k, "bless", 1, true) or string.find(k, "boon", 1, true) then return "buff" end
+        if string.find(k, "weather", 1, true) then return "weather" end
+        return nil
+    end
+    local function add(id, key, value)
+        id = tostring(id)
+        if id == "" or seen[id] or #mods >= 12 then return end
+        seen[id] = true
+        local name, desc, kind = portal_lookup(id)
+        if string.find(string.lower(key), "weather", 1, true) and WeatherData and type(WeatherData[id]) == "table" then
+            name = WeatherData[id].name or name
+            desc = WeatherData[id].description or desc
+        end
+        table.insert(mods, { id = id, name = name, desc = desc, kind = kind or kind_of(key), value = tonumber(value) })
+    end
+    local function scan(tbl, depth)
+        if type(tbl) ~= "table" or depth > 3 then return end
+        for k, v in pairs(tbl) do
+            local key = tostring(k)
+            local lk = string.lower(key)
+            if string.find(lk, "lane", 1, true) and tonumber(v) and not lanes then
+                lanes = tonumber(v)
+            end
+            local hit = false
+            for _, w in ipairs(MOD_KEYS) do if string.find(lk, w, 1, true) then hit = true break end end
+            if hit then
+                if type(v) == "string" then
+                    add(v, key)
+                elseif type(v) == "table" then
+                    for k2, v2 in pairs(v) do
+                        if type(v2) == "string" then
+                            add(v2, key)
+                        elseif type(v2) == "table" then
+                            local id = v2.id or v2.modifier or v2.challenge or v2.name or v2.type or v2._t
+                            if id then add(id, key, v2.value or v2.amount or v2._d) elseif type(k2) == "string" then add(k2, key) end
+                        elseif type(k2) == "string" and (v2 == true or tonumber(v2)) then
+                            add(k2, key, tonumber(v2))
+                        end
+                    end
+                end
+            elseif type(v) == "table" then
+                scan(v, depth + 1)
+            end
+        end
+    end
+    scan(ud, 0)
+    if not lanes and type(info) == "table" then lanes = tonumber(info._portal_lanes or info.portal_lanes or info.lanes) end
+    return lanes, mods
+end
+
+-- v3.13: ส่งโครงข้อมูลดิบของประตูไว้ให้แอดมินตรวจ (ไม่เกิน 2 นาทีครั้ง, สูงสุด 3 บาน)
+local last_portal_probe = 0
+local function build_portal_probe()
+    if (os.time() - last_portal_probe) < 120 then return nil end
+    last_portal_probe = os.time()
+    local function dump(v, depth)
+        local t = typeof(v)
+        if t == "string" then return #v > 100 and string.sub(v, 1, 100) or v end
+        if t == "number" or t == "boolean" then return v end
+        if t ~= "table" then return "<" .. t .. ">" end
+        if depth <= 0 then return "<table>" end
+        local o, n = {}, 0
+        for k, x in pairs(v) do n = n + 1 if n > 40 then break end o[tostring(k)] = dump(x, depth - 1) end
+        return o
+    end
+    local out, n = {}, 0
+    local inv_data = GUIService.session.inventory.inventory_profile_data
+    for _, u in pairs(inv_data.unique_items or {}) do
+        local ud = type(u) == "table" and type(u._unique_item_data) == "table" and u._unique_item_data or nil
+        if ud and ud._unique_portal_data then
+            n = n + 1
+            table.insert(out, { item_id = tostring(u.item_id), data = dump(ud, 5), info = dump(Items[u.item_id], 2) })
+            if n >= 3 then break end
+        end
+    end
+    if n == 0 then return nil end
+    local ok, json = pcall(function() return HttpService:JSONEncode(out) end)
+    return ok and json or nil
+end
+
 local function build_inventory()
     local inv_data = GUIService.session.inventory.inventory_profile_data
     local inv = { units = {}, items = {}, skins = {}, portals = {} }
@@ -519,6 +622,9 @@ local function build_inventory()
                 local pd = ud._unique_portal_data
                 local rs = pd and tonumber(pd._portal_reward_scale)
                 if rs then entry.reward = math.floor(rs * 10 + 0.5) / 10 end
+                local lanes, mods = portal_details(ud, info)
+                entry.lanes = lanes
+                entry.mods = mods
             elseif cat == "Charm" then
                 local cd = type(ud._unique_charm_data) == "table" and ud._unique_charm_data or nil
                 entry.tier = info and tonumber(info.tier) or nil
@@ -927,9 +1033,7 @@ local function build_dungeon()
 end
 
 local function website_enabled()
-    return WEBSITE_API_URL ~= ""
-        and WEBSITE_API_KEY ~= ""
-        and not string.find(WEBSITE_API_KEY, "ใส่_", 1, true)
+    return WEBSITE_API_URL ~= "" and WEBSITE_API_KEY ~= "" and not string.find(WEBSITE_API_KEY, "ใส่_", 1, true)
 end
 
 -- คืนค่า: "ok" = ส่งสำเร็จ, "retry" = ส่งไม่ติดชั่วคราว (เน็ต/เว็บปิด) ควรลองใหม่, "drop" = เว็บปฏิเสธ (เช่นคีย์ผิด) ลองใหม่ก็ไม่ผ่าน
@@ -950,6 +1054,8 @@ local function send_website(match)
         }
         local okd, dun = pcall(build_dungeon)
         if okd and dun then p.dungeon = dun end
+        local okpp, pprobe = pcall(build_portal_probe)
+        if okpp and pprobe then p.portalProbe = pprobe end
         local okp, probe = pcall(build_dungeon_probe)
         if okp and probe then p.dungeonProbe = probe end
         if match then p.match = match end
@@ -1295,7 +1401,7 @@ if not http_request then
     return
 end
 if not website_enabled() and not discord_enabled() then
-    warn("[AA Tracker] ยังไม่ได้ใส่ WEBSITE_API_URL/WEBSITE_API_KEY หรือ WEBHOOK_URL")
+    warn("[AA Tracker] ยังไม่ได้ใส่คีย์ใน getgenv().AA_TRACKER_CFG = { key = \"...\" } หรือ WEBHOOK_URL")
 end
 
 -- ==========================================
@@ -1311,141 +1417,14 @@ local queue_tp = queue_on_teleport
     or (syn and syn.queue_on_teleport)
     or (fluxus and fluxus.queue_on_teleport)
 
-local function github_private_enabled()
-    return GITHUB_OWNER ~= ""
-        and GITHUB_REPO ~= ""
-        and GITHUB_FILE ~= ""
-        and GITHUB_TOKEN ~= ""
-        and not string.find(GITHUB_TOKEN, "ใส่_", 1, true)
-end
-
-local function github_public_raw_url()
-    local cfg = getgenv and getgenv().AA_TRACKER_CFG
-    if type(cfg) == "table" and type(cfg.raw_url) == "string" and cfg.raw_url ~= "" then
-        return cfg.raw_url
-    end
-    if GITHUB_OWNER ~= "" and GITHUB_REPO ~= "" and GITHUB_FILE ~= "" then
-        local clean_path = GITHUB_FILE:gsub("^/+", ""):gsub(" ", "%%20")
-        return string.format("https://raw.githubusercontent.com/%s/%s/%s/%s", GITHUB_OWNER, GITHUB_REPO, GITHUB_BRANCH, clean_path)
-    end
-    if GITHUB_RAW_URL ~= "" then
-        return GITHUB_RAW_URL
-    end
-    return nil
-end
-
 local function setup_rerun()
-    local public_raw = github_public_raw_url()
-    if not AUTO_RERUN or (not github_private_enabled() and not public_raw and not website_enabled()) then return end
+    if not AUTO_RERUN or not website_enabled() then return end
     if not queue_tp then
-        warn("[AA Tracker] Executor นี้ไม่รองรับ queue_on_teleport — ใส่ตัวรันไว้ในโฟลเดอร์ autoexec เพื่อให้รันเองหลังวาร์ป")
+        warn("[AA Tracker] Executor นี้ไม่รองรับ queue_on_teleport — ใส่สคริปต์ไว้ในโฟลเดอร์ autoexec เพื่อให้รันเองหลังวาร์ป")
         return
     end
-    local code
-    if github_private_enabled() then
-        local clean_path = GITHUB_FILE:gsub("^/+", ""):gsub(" ", "%%20")
-        local api_url = string.format("https://api.github.com/repos/%s/%s/contents/%s?ref=%s", GITHUB_OWNER, GITHUB_REPO, clean_path, GITHUB_BRANCH)
-        local raw_url = string.format("https://raw.githubusercontent.com/%s/%s/%s/%s", GITHUB_OWNER, GITHUB_REPO, GITHUB_BRANCH, clean_path)
-        code = string.format([==[
-if getgenv then
-    getgenv().AA_TRACKER_CFG = {
-        url = %q, key = %q, webhook = %q, raw_url = %q,
-        gh_owner = %q, gh_repo = %q, gh_branch = %q, gh_file = %q, gh_token = %q,
-    }
-end
-repeat task.wait(0.5) until game:IsLoaded()
-local req = (syn and syn.request) or (http and http.request) or http_request or (fluxus and fluxus.request) or request
-local src = nil
-local function try_fetch(target_url, accept_header)
-    local headers = {
-        ["Authorization"] = "Bearer " .. %q,
-        ["User-Agent"] = "AA-Tracker-Loader",
-    }
-    if accept_header then
-        headers["Accept"] = accept_header
-        headers["X-GitHub-Api-Version"] = "2022-11-28"
-    end
-    local ok, r = pcall(function()
-        return req({ Url = target_url, Method = "GET", Headers = headers })
-    end)
-    if ok and r and tonumber(r.StatusCode) == 200 and type(r.Body) == "string" and #r.Body > 1000 then
-        return r.Body
-    end
-    return nil
-end
-for attempt = 1, 4 do
-    src = try_fetch(%q, "application/vnd.github.raw+json") or try_fetch(%q, nil)
-    if src then break end
-    task.wait(3)
-end
-if src and writefile then pcall(writefile, "aa_tracker_cache.lua", src) end
-if not src and readfile and isfile then
-    pcall(function() if isfile("aa_tracker_cache.lua") then src = readfile("aa_tracker_cache.lua") end end)
-end
-if src then
-    local fn, lerr = loadstring(src)
-    if fn then
-        print("[AA Tracker] รันสคริปต์จาก GitHub Private Repo ต่ออัตโนมัติหลังวาร์ปแล้ว")
-        task.spawn(fn)
-    else
-        warn("[AA Tracker] สคริปต์ที่โหลดมาใช้งานไม่ได้:", lerr)
-    end
-else
-    warn("[AA Tracker] โหลดสคริปต์จาก GitHub หลังวาร์ปไม่สำเร็จ (และยังไม่มีสำเนาในเครื่อง)")
-end
-]==], WEBSITE_API_URL, WEBSITE_API_KEY, WEBHOOK_URL, GITHUB_RAW_URL, GITHUB_OWNER, GITHUB_REPO, GITHUB_BRANCH, GITHUB_FILE, GITHUB_TOKEN, GITHUB_TOKEN, api_url, raw_url)
-    elseif public_raw then
-        code = string.format([==[
-if getgenv then
-    getgenv().AA_TRACKER_CFG = {
-        url = %q, key = %q, webhook = %q, raw_url = %q,
-        gh_owner = %q, gh_repo = %q, gh_branch = %q, gh_file = %q,
-    }
-end
-repeat task.wait(0.5) until game:IsLoaded()
-local req = (syn and syn.request) or (http and http.request) or http_request or (fluxus and fluxus.request) or request
-local src = nil
-local function try_fetch(target_url)
-    if req then
-        local ok, r = pcall(function()
-            return req({ Url = target_url, Method = "GET", Headers = { ["User-Agent"] = "AA-Tracker-Loader" } })
-        end)
-        if ok and r and tonumber(r.StatusCode) == 200 and type(r.Body) == "string" and #r.Body > 1000 then
-            return r.Body
-        end
-    end
-    local ok2, body = pcall(function()
-        return game:HttpGet(target_url)
-    end)
-    if ok2 and type(body) == "string" and #body > 1000 then
-        return body
-    end
-    return nil
-end
-for attempt = 1, 4 do
-    src = try_fetch(%q)
-    if src then break end
-    task.wait(3)
-end
-if src and writefile then pcall(writefile, "aa_tracker_cache.lua", src) end
-if not src and readfile and isfile then
-    pcall(function() if isfile("aa_tracker_cache.lua") then src = readfile("aa_tracker_cache.lua") end end)
-end
-if src then
-    local fn, lerr = loadstring(src)
-    if fn then
-        print("[AA Tracker] รันสคริปต์จาก GitHub Raw ต่ออัตโนมัติหลังวาร์ปแล้ว")
-        task.spawn(fn)
-    else
-        warn("[AA Tracker] สคริปต์ที่โหลดมาใช้งานไม่ได้:", lerr)
-    end
-else
-    warn("[AA Tracker] โหลดสคริปต์จาก GitHub Raw หลังวาร์ปไม่สำเร็จ (และยังไม่มีสำเนาในเครื่อง)")
-end
-]==], WEBSITE_API_URL, WEBSITE_API_KEY, WEBHOOK_URL, public_raw, GITHUB_OWNER, GITHUB_REPO, GITHUB_BRANCH, GITHUB_FILE, public_raw)
-    else
-        local script_url = WEBSITE_API_URL:gsub("/api/sync/?$", "/api/script")
-        code = string.format([==[
+    local script_url = WEBSITE_API_URL:gsub("/api/sync/?$", "/api/script")
+    local code = string.format([==[
 if getgenv then getgenv().AA_TRACKER_CFG = { url = %q, key = %q, webhook = %q } end
 repeat task.wait(0.5) until game:IsLoaded()
 local req = (syn and syn.request) or (http and http.request) or http_request or (fluxus and fluxus.request) or request
@@ -1458,6 +1437,12 @@ for attempt = 1, 4 do
     end)
     if src then break end
     task.wait(3)
+end
+if not src then
+    pcall(function()
+        local s = game:HttpGet("https://raw.githubusercontent.com/france7556-glitch/aa-tracker/main/webhook.txt")
+        if type(s) == "string" and #s > 1000 then src = s end
+    end)
 end
 if src and writefile then pcall(writefile, "aa_tracker_cache.lua", src) end
 if not src and readfile and isfile then
@@ -1475,7 +1460,6 @@ else
     warn("[AA Tracker] โหลดสคริปต์หลังวาร์ปไม่สำเร็จ (เว็บปิดอยู่ และยังไม่มีสำเนาในเครื่อง)")
 end
 ]==], WEBSITE_API_URL, WEBSITE_API_KEY, WEBHOOK_URL, script_url, WEBSITE_API_KEY)
-    end
     local ok, err = pcall(queue_tp, code)
     if ok then
         print("[AA Tracker] ตั้งค่ารันตัวเองใหม่หลังวาร์ปแล้ว")
