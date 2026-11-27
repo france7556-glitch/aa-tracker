@@ -11,7 +11,7 @@ local SYNC_INTERVAL = 5                                     -- ส่งข้�
 local SHOW_ALL_INVENTORY = true        -- (Discord) true = แสดงไอเทมทั้งหมดในกระเป๋า
 local TEST_ON_EXECUTE = false          -- (Discord) true = ส่งข้อความทดสอบทันทีที่รัน
 local AUTO_RERUN = true               -- true = หลังวาร์ปเข้าด่าน/กลับ Lobby ให้สคริปต์รันตัวเองใหม่อัตโนมัติ (v2.0)
-local SCRIPT_VERSION = "aa-webhook-3.22"
+local SCRIPT_VERSION = "aa-webhook-3.24"
 print("[AA Tracker] เริ่มทำงาน " .. SCRIPT_VERSION .. " — ถ้าเห็นข้อความนี้แปลว่าสคริปต์รันได้")
 
 -- ค่าที่ส่งต่อมาจากรอบก่อนวาร์ป (ตอนสคริปต์รันตัวเองใหม่หลังวาร์ป) จะทับค่าด้านบน
@@ -926,6 +926,76 @@ local function unit_extra(u)
     return out
 end
 
+-- v3.24: แปลงรหัสรูปจากเกม (rbxassetid://, ?id=, หรือตัวเลขล้วน > 0) ให้ปลอดภัยและเป็นรูปแบบเดียวกัน
+local asset_icon_cache = {}
+local ASSET_INFO_FIELDS = { "image", "icon", "thumbnail", "icon_id", "Image", "Icon" }
+
+local function normalize_asset_id(val)
+    if type(val) == "number" then
+        if val > 0 and math.floor(val) == val then
+            return "rbxassetid://" .. string.format("%.0f", val)
+        end
+        return nil
+    end
+    if type(val) ~= "string" then return nil end
+    local digits = string.match(string.lower(val), "rbxassetid://(%d+)")
+        or string.match(val, "[?&]id=(%d+)")
+        or string.match(val, "^%s*(%d+)%s*$")
+    if digits and (tonumber(digits) or 0) > 0 then
+        return "rbxassetid://" .. digits
+    end
+    return nil
+end
+
+local function extract_asset_id(info, folder_name, key)
+    local ok, res = pcall(function()
+        if type(info) == "table" then
+            for _, field in ipairs(ASSET_INFO_FIELDS) do
+                local norm = normalize_asset_id(info[field])
+                if norm then return norm end
+            end
+        end
+        if type(folder_name) ~= "string" or folder_name == "" or key == nil or tostring(key) == "" then
+            return nil
+        end
+        local skey = tostring(key)
+        local ckey = folder_name .. ":" .. skey
+        if asset_icon_cache[ckey] then return asset_icon_cache[ckey] end
+
+        local assets = Loader and Loader.get_assets_path and Loader.get_assets_path()
+        local folder = assets and assets:FindFirstChild(folder_name)
+        if not folder and assets then
+            local gui = assets:FindFirstChild("gui")
+            if gui then folder = gui:FindFirstChild(folder_name) end
+        end
+        local obj = folder and folder:FindFirstChild(skey)
+        if not obj then return nil end
+
+        local function try_img(inst)
+            if inst and (inst:IsA("ImageLabel") or inst:IsA("ImageButton")) then
+                return normalize_asset_id(inst.Image)
+            end
+            return nil
+        end
+
+        local found = try_img(obj)
+            or try_img(obj:FindFirstChild("main"))
+            or try_img(obj:FindFirstChild("icon"))
+            or try_img(obj:FindFirstChild("Icon"))
+            or try_img(obj:FindFirstChildWhichIsA("ImageLabel", true))
+            or try_img(obj:FindFirstChildWhichIsA("ImageButton", true))
+        if not found then
+            for _, d in ipairs(obj:GetDescendants()) do
+                found = try_img(d)
+                if found then break end
+            end
+        end
+        if found then asset_icon_cache[ckey] = found end
+        return found
+    end)
+    return ok and res or nil
+end
+
 local function build_inventory()
     local inv_data = GUIService.session.inventory.inventory_profile_data
     local inv = { units = {}, items = {}, skins = {}, portals = {} }
@@ -939,6 +1009,7 @@ local function build_inventory()
                 rarity = info and info.rarity and tostring(info.rarity) or nil,
                 count = count,
                 group = info and info.item_group and tostring(info.item_group) or nil, -- v3.16: หมวดของเกม (ใช้แยกสกิน)
+                image = extract_asset_id(info, "ItemIcons", item_id), -- v3.24
             })
         end
     end
@@ -952,6 +1023,7 @@ local function build_inventory()
             name = (info and info.name) or tostring(u_item.item_id),
             rarity = info and info.rarity and tostring(info.rarity) or nil,
             tier = tier,
+            image = extract_asset_id(info, "ItemIcons", u_item.item_id), -- v3.24
         }
         -- v3.6: รายละเอียดเพิ่มสำหรับหน้ากระเป๋าบนเว็บ
         pcall(function()
@@ -989,6 +1061,10 @@ local function build_inventory()
                 if det.range ~= nil then entry.range = det.range end
                 if det.desc ~= nil then entry.desc = det.desc end
                 if det.defenseStats ~= nil then entry.defenseStats = det.defenseStats end
+                if not entry.image then
+                    local def_id = (type(info) == "table" and type(info.usage) == "table" and info.usage._defense_unit) or u_item.item_id
+                    if def_id then entry.image = extract_asset_id(Units[def_id], "UnitIcons", def_id) end
+                end
             end
         end)
         table.insert(inv[cat], entry)
@@ -1009,6 +1085,7 @@ local function build_inventory()
                         level = unit_level(u),
                         traits = unit_traits(u),
                         shiny = u.shiny == true or nil,
+                        image = extract_asset_id(u_info, "UnitIcons", u.unit_id), -- v3.24
                     })
                 end
             end
@@ -1052,6 +1129,7 @@ local function build_team()
                     rarity = u_info and u_info.rarity and tostring(u_info.rarity) or nil,
                     traits = unit_traits(u),
                     shiny = u.shiny == true or nil,
+                    image = extract_asset_id(u_info, "UnitIcons", u.unit_id), -- v3.24
                 })
             end
         end
@@ -1170,16 +1248,30 @@ local MapIcons = nil
 pcall(function() MapIcons = Loader.get_assets_path().MapIcons end)
 
 local function current_map_image()
-    if Loader.IsLobby or not MapIcons then return nil end
+    if Loader.IsLobby then return nil end
     local ok, img = pcall(function()
         local level_data = Loader.LevelData or {}
         local level_tbl = level_data.id and Levels[level_data.id]
         local map_id = level_data._map_icon_id or level_data.map or (level_tbl and (level_tbl._map_icon_id or level_tbl.map))
-        local icon = map_id and MapIcons:FindFirstChild(tostring(map_id))
-        local main = icon and icon:FindFirstChild("main")
-        if main and (main:IsA("ImageLabel") or main:IsA("ImageButton")) then return main.Image end
-        local any = icon and icon:FindFirstChildWhichIsA("ImageLabel", true)
-        return any and any.Image or nil
+        if not map_id then return nil end
+        if MapIcons then
+            local icon = MapIcons:FindFirstChild(tostring(map_id))
+            local main = icon and icon:FindFirstChild("main")
+            if main and (main:IsA("ImageLabel") or main:IsA("ImageButton")) then
+                local norm = normalize_asset_id(main.Image)
+                if norm then return norm end
+            end
+            local any = icon and (icon:FindFirstChildWhichIsA("ImageLabel", true) or icon:FindFirstChildWhichIsA("ImageButton", true))
+            local norm = any and normalize_asset_id(any.Image)
+            if norm then return norm end
+        end
+        local fb = extract_asset_id(Maps and Maps[map_id], "MapIcons", map_id)
+        if fb then return fb end
+        local raw_map = level_data.map or (level_tbl and level_tbl.map)
+        if raw_map and raw_map ~= map_id then
+            return extract_asset_id(Maps and Maps[raw_map], "MapIcons", raw_map)
+        end
+        return nil
     end)
     if ok and type(img) == "string" and img ~= "" then return img end
     return nil
@@ -1255,25 +1347,78 @@ local function build_status()
             st.portalLanes = tonumber(level_data._portal_lanes)
         end
     end)
-    -- v3.15: บัฟ/ดีบัฟของด่าน (Level Modifiers เช่น Daily Challenge) — ทุกค่าในโฟลเดอร์ GameModifiers ของเกม
+    -- v3.23: บัฟ/ดีบัฟของด่าน (Misty Village / Raid / Challenge / Portal):
+    -- รวมทั้ง Loader.LevelData._levelmodifiers, _weak_against (จุดอ่อนธาตุ = บัฟ), _strong_against (ต้านทานธาตุ = ดีบัฟ) และ workspace._DATA.GameModifiers
     pcall(function()
+        local mods, seen = {}, {}
+        local function push(entry)
+            if #mods >= 30 or not entry or not entry.id or seen[entry.id] then return end
+            seen[entry.id] = true
+            table.insert(mods, entry)
+        end
+        local level_data = Loader.LevelData or {}
+        local level_tbl = level_data.id and Levels[level_data.id]
+        -- 1) จุดอ่อนธาตุของศัตรู (บัฟผู้เล่น เช่น water_damage amplification=2 → ×3)
+        local weaks = level_data._weak_against or (level_tbl and level_tbl._weak_against)
+        if type(weaks) == "table" then
+            for _, w in pairs(weaks) do
+                if type(w) == "table" then
+                    local dt = w.damage_type or w.type or w.element
+                    if type(dt) == "string" and dt ~= "" then
+                        local amp = tonumber(w.amplification or w.amp or w.multiplier)
+                        local mult = amp and (math.floor((1 + amp) * 100 + 0.5) / 100) or 2
+                        push({ id = "weak_" .. dt, value = mult, kind = "buff" })
+                    end
+                end
+            end
+        end
+        -- 2) ต้านทานธาตุของศัตรู (ดีบัฟผู้เล่น)
+        local strongs = level_data._strong_against or (level_tbl and level_tbl._strong_against)
+        if type(strongs) == "table" then
+            for _, s in pairs(strongs) do
+                if type(s) == "table" then
+                    local dt = s.damage_type or s.type or s.element
+                    if type(dt) == "string" and dt ~= "" then
+                        local val = tonumber(s.amplification or s.reduction or s.multiplier or s.value)
+                        push({ id = "strong_" .. dt, value = val or true, kind = "debuff" })
+                    end
+                end
+            end
+        end
+        -- 3) มอดิฟายเออร์ประจำด่าน (เช่น fast_enemies_2, short_range)
+        local lmods = level_data._levelmodifiers or (level_tbl and level_tbl._levelmodifiers)
+        if type(lmods) == "table" then
+            for _, m in pairs(lmods) do
+                local id = type(m) == "table" and (m.id or m.modifier or m.name) or (type(m) == "string" and m or nil)
+                if type(id) == "string" and id ~= "" then
+                    local nm, ds, kd = portal_lookup(id)
+                    push({
+                        id = id,
+                        value = true,
+                        name = nm,
+                        desc = clean_richtext(ds),
+                        kind = kd or "debuff",
+                    })
+                end
+            end
+        end
+        -- 4) ตัวคูณสดในด่าน (workspace._DATA.GameModifiers)
         local data = workspace:FindFirstChild("_DATA")
         local gm = data and data:FindFirstChild("GameModifiers")
-        if not gm then return end
-        local mods = {}
-        local function add(name, v)
-            if #mods >= 30 then return end
-            local t = typeof(v)
-            if t == "number" then table.insert(mods, { id = tostring(name), value = math.floor(v * 1000 + 0.5) / 1000 })
-            elseif t == "boolean" then table.insert(mods, { id = tostring(name), value = v })
-            elseif t == "string" and v ~= "" then table.insert(mods, { id = tostring(name), value = string.sub(v, 1, 40) }) end
+        if gm then
+            local function add_gm(name, v)
+                local t = typeof(v)
+                if t == "number" then push({ id = tostring(name), value = math.floor(v * 1000 + 0.5) / 1000 })
+                elseif t == "boolean" then push({ id = tostring(name), value = v })
+                elseif t == "string" and v ~= "" then push({ id = tostring(name), value = string.sub(v, 1, 40) }) end
+            end
+            for _, c in ipairs(gm:GetChildren()) do
+                local ok, v = pcall(function() return c.Value end)
+                if ok then add_gm(c.Name, v) end
+            end
+            for k, v in pairs(gm:GetAttributes()) do add_gm(k, v) end
         end
-        for _, c in ipairs(gm:GetChildren()) do
-            local ok, v = pcall(function() return c.Value end)
-            if ok then add(c.Name, v) end
-        end
-        for k, v in pairs(gm:GetAttributes()) do add(k, v) end
-        st.modifiers = mods
+        if #mods > 0 then st.modifiers = mods end
     end)
     local boss_name, boss_hp = boss_info()
     if boss_hp then
@@ -1365,6 +1510,33 @@ local function interesting(name)
     for _, w in ipairs(WANT) do if string.find(l, w, 1, true) then return true end end
     return false
 end
+-- v3.10: ข้อมูลดันเจี้ยนที่จัดรูปแล้ว (บัฟ/คำสาปที่เลือก, ชีวิต, เงิน, หีบ, จุดอ่อนธาตุ)
+-- อยู่ที่ profile_data.dungeon_data + Loader.LevelData._dungeon / _weak_against • ชื่อ/คำอธิบายลองหาจากข้อมูลไอเทมของเกม
+local DUNGEON_DATA_MODULES = { "DungeonItems", "DungeonItemData", "Dungeon", "DungeonData", "Roguelike", "RoguelikeItems", "DungeonRelics", "DungeonCurses", "Curses", "Relics" }
+local dungeon_db = nil
+local function dungeon_lookup(id)
+    if dungeon_db == nil then
+        dungeon_db = {}
+        for _, mod in ipairs(DUNGEON_DATA_MODULES) do
+            pcall(function()
+                local d = Loader.load_data(script, mod)
+                if type(d) == "table" then table.insert(dungeon_db, d) end
+            end)
+        end
+    end
+    for _, d in ipairs(dungeon_db) do
+        local e = d[id]
+        if type(e) == "table" then
+            local name = e.name or e.display_name or e.title
+            local desc = e.description or e.desc or e.text
+            return type(name) == "string" and name or nil, type(desc) == "string" and desc or nil
+        end
+    end
+    local info = Items[id]
+    if type(info) == "table" then return info.name, info.description end
+    return nil, nil
+end
+
 local function build_dungeon_probe()
     if not is_dungeon_now() or (os.time() - last_probe) < PROBE_EVERY then return nil end
     last_probe = os.time()
@@ -1443,38 +1615,53 @@ local function build_dungeon_probe()
         for k, val in pairs(Loader) do if interesting(k) then lh[tostring(k)] = dump(val, 2, {}, budget) end end
         p.loader_hits = lh
     end)
+    -- v3.24: เก็บรหัสบัฟ/คำสาปในดันเจี้ยนที่ dungeon_lookup หาไม่เจอ ร่วมกับป้ายข้อความที่มองเห็นบนจอ (สูงสุด 20 รายการ)
+    pcall(function()
+        local pd = GUIService.session and GUIService.session.profile_data
+        local dd = type(pd) == "table" and pd.dungeon_data or nil
+        if type(dd) ~= "table" then return end
+        local unk, seen = {}, {}
+        for _, it in pairs(dd._items or {}) do
+            if #unk >= 20 then break end
+            if type(it) == "table" and it.id then
+                local id = tostring(it.id)
+                if not seen[id] then
+                    local name = dungeon_lookup(id)
+                    if not name then
+                        seen[id] = true
+                        table.insert(unk, { id = id, raw = dump(it, 2, {}, budget) })
+                    end
+                end
+            end
+        end
+        if #unk > 0 then
+            local labels = {}
+            for _, g in ipairs(LocalPlayer.PlayerGui:GetChildren()) do
+                if #labels >= 20 then break end
+                if g:IsA("ScreenGui") and g.Enabled then
+                    for _, d in ipairs(g:GetDescendants()) do
+                        if #labels >= 20 then break end
+                        if d:IsA("TextLabel") and d.Visible and d.Text and d.Text ~= "" then
+                            local tx = d.Text
+                            local fn = d:GetFullName()
+                            if interesting(tx) or interesting(fn) or string.find(string.lower(fn), "inventory", 1, true) then
+                                table.insert(labels, fn .. " = " .. string.sub(tx, 1, 100))
+                            end
+                        end
+                    end
+                end
+            end
+            p.unknown_items = { ids = unk, gui_labels = labels }
+        end
+    end)
     local ok, json = pcall(function() return HttpService:JSONEncode(p) end)
     if ok then print("[AA Tracker] ส่งข้อมูลสำรวจ Dungeon (" .. #json .. " ตัวอักษร)") return json end
     return nil
 end
 
--- v3.10: ข้อมูลดันเจี้ยนที่จัดรูปแล้ว (บัฟ/คำสาปที่เลือก, ชีวิต, เงิน, หีบ, จุดอ่อนธาตุ)
--- อยู่ที่ profile_data.dungeon_data + Loader.LevelData._dungeon / _weak_against • ชื่อ/คำอธิบายลองหาจากข้อมูลไอเทมของเกม
-local DUNGEON_DATA_MODULES = { "DungeonItems", "DungeonItemData", "Dungeon", "DungeonData", "Roguelike", "RoguelikeItems", "DungeonRelics", "DungeonCurses", "Curses", "Relics" }
-local dungeon_db = nil
-local function dungeon_lookup(id)
-    if dungeon_db == nil then
-        dungeon_db = {}
-        for _, mod in ipairs(DUNGEON_DATA_MODULES) do
-            pcall(function()
-                local d = Loader.load_data(script, mod)
-                if type(d) == "table" then table.insert(dungeon_db, d) end
-            end)
-        end
-    end
-    for _, d in ipairs(dungeon_db) do
-        local e = d[id]
-        if type(e) == "table" then
-            local name = e.name or e.display_name or e.title
-            local desc = e.description or e.desc or e.text
-            return type(name) == "string" and name or nil, type(desc) == "string" and desc or nil
-        end
-    end
-    local info = Items[id]
-    if type(info) == "table" then return info.name, info.description end
-    return nil, nil
-end
-local function build_dungeon()
+-- v3.24: จำทรัพยากรตั้งต้นของห้องดันเจี้ยนปัจจุบัน (รีเซ็ตเมื่อ depth เปลี่ยน) เพื่อคำนวณ gain ของห้องจริง
+local dungeon_start_res = nil
+local function build_dungeon(skip_start_init)
     if Loader.IsLobby then return nil end
     local level_data = Loader.LevelData or {}
     local dg = level_data._dungeon
@@ -1504,6 +1691,20 @@ local function build_dungeon()
             end
         end
     end
+    if not skip_start_init and out.depth then
+        if not dungeon_start_res or dungeon_start_res.depth ~= out.depth then
+            dungeon_start_res = {
+                depth = out.depth,
+                money = out.money,
+                chests = out.chests,
+                goldChests = out.goldChests,
+            }
+        else
+            if dungeon_start_res.money == nil and out.money ~= nil then dungeon_start_res.money = out.money end
+            if dungeon_start_res.chests == nil and out.chests ~= nil then dungeon_start_res.chests = out.chests end
+            if dungeon_start_res.goldChests == nil and out.goldChests ~= nil then dungeon_start_res.goldChests = out.goldChests end
+        end
+    end
     for _, w in pairs(level_data._weak_against or {}) do
         if type(w) == "table" and w.damage_type then
             table.insert(out.weak, { type = tostring(w.damage_type), amp = math.floor((tonumber(w.amplification) or 1) * 100 + 0.5) / 100 })
@@ -1515,6 +1716,33 @@ local function build_dungeon()
         if c and tonumber(c.Value) and c.Value ~= 1 then out.costScale = math.floor(c.Value * 100 + 0.5) / 100 end
     end)
     return out
+end
+
+-- v3.24: สร้างข้อมูลดันเจี้ยนประจำแมตช์ (พร้อม gain เทียบกับค่าตั้งต้นของห้องเดียวกัน ถ้ามี)
+local function build_match_dungeon()
+    local ok, cur_dg = pcall(build_dungeon, true)
+    if not ok or type(cur_dg) ~= "table" then return nil end
+    local gain = nil
+    if dungeon_start_res and cur_dg.depth and dungeon_start_res.depth == cur_dg.depth then
+        local has_g = (cur_dg.money ~= nil and dungeon_start_res.money ~= nil)
+            or (cur_dg.chests ~= nil and dungeon_start_res.chests ~= nil)
+            or (cur_dg.goldChests ~= nil and dungeon_start_res.goldChests ~= nil)
+        if has_g then
+            gain = {
+                money = (cur_dg.money ~= nil and dungeon_start_res.money ~= nil) and (cur_dg.money - dungeon_start_res.money) or nil,
+                chests = (cur_dg.chests ~= nil and dungeon_start_res.chests ~= nil) and (cur_dg.chests - dungeon_start_res.chests) or nil,
+                goldChests = (cur_dg.goldChests ~= nil and dungeon_start_res.goldChests ~= nil) and (cur_dg.goldChests - dungeon_start_res.goldChests) or nil,
+            }
+        end
+    end
+    return {
+        depth = cur_dg.depth,
+        lives = cur_dg.lives,
+        money = cur_dg.money,
+        chests = cur_dg.chests,
+        goldChests = cur_dg.goldChests,
+        gain = gain,
+    }
 end
 
 local function website_enabled()
@@ -1633,6 +1861,7 @@ local function match_payload(m)
     return {
         id = m.id, map = m.map, act = m.act, mode = m.mode, result = m.result, wave = m.wave,
         image = m.image, durationSec = m.durationSec, rewards = m.rewards or {}, endedAt = m.endedAt,
+        dungeon = m.dungeon, -- v3.24
     }
 end
 
@@ -1722,6 +1951,7 @@ local function queue_late_drops(m)
     table.insert(pending, {
         id = m.id, map = m.map, act = m.act, mode = m.mode, result = m.result, wave = m.wave,
         image = m.image, durationSec = m.durationSec, endedAt = m.endedAt,
+        dungeon = m.dungeon, -- v3.24
         rewards = m.rewards or {}, needs_drops = true, late = true, before = after,
     })
     while #pending > PENDING_MAX do table.remove(pending, 1) end
@@ -2034,6 +2264,7 @@ if Loader.IsLobby then
 end
 
 local before_snapshot = take_snapshot()
+pcall(build_dungeon) -- v3.24: เก็บทรัพยากรตั้งต้นของห้องดันเจี้ยนทันทีที่เริ่มด่าน
 local match_start = os.time()
 MATCH_STARTED_AT = match_start
 local webhook_sent = false -- เจอว่าจบด่านแล้ว
@@ -2051,7 +2282,7 @@ local function stash_now()
     end
     local okb, before = pcall(compact_snapshot, before_snapshot)
     local id = tostring(LocalPlayer.UserId) .. "-" .. tostring(match_start)
-    stash_match({
+    local entry = {
         id = id,
         map = map_name,
         act = stage_name,
@@ -2064,7 +2295,11 @@ local function stash_now()
         endedAt = os.time(),
         needs_drops = true,
         before = okb and before or nil,
-    })
+    }
+    if is_dungeon_match(entry) or is_dungeon_now() then
+        entry.dungeon = build_match_dungeon()
+    end
+    stash_match(entry)
     current_match_id = id
     print("[AA Tracker] จบแมตช์:", map_name, is_win and "ชนะ" or "แพ้", "• Wave", tostring((GAME_RESULT and GAME_RESULT.waves) or wave_str), "— เก็บผลไว้แล้ว กำลังรอของเข้ากระเป๋า")
 end
@@ -2080,6 +2315,12 @@ local function finish_and_send()
     local okd, drops = pcall(function() return calculate_drops(before_snapshot, take_snapshot()) end)
     if not okd then warn("[AA Tracker] คำนวณของดรอปไม่ได้:", drops); drops = {} end
     m.rewards = drops_to_rewards(drops)
+    if is_dungeon_match(m) or is_dungeon_now() then
+        local dg_now = build_match_dungeon()
+        if dg_now and (not m.dungeon or not m.dungeon.depth or dg_now.depth == m.dungeon.depth) then
+            m.dungeon = dg_now
+        end
+    end
     m.needs_drops = nil
     m.before = nil
     -- Discord (ถ้าตั้งไว้)
@@ -2096,7 +2337,7 @@ local function finish_and_send()
     if not okh then warn("[AA Tracker] ส่ง Discord ไม่สำเร็จ (ยังส่งเข้าเว็บต่อ):", herr) end
     print("[AA Tracker] ของดรอปตานี้", #m.rewards, "รายการ → ส่งเข้าเว็บ")
     send_match(m)
-    if is_dungeon_match(m) then queue_late_drops(m) end
+    if m.dungeon or is_dungeon_match(m) then queue_late_drops(m) end
 end
 
 -- reason: "results" = เกมแจ้งจบด่าน/หน้าสรุปผลขึ้น, "teleport" = กำลังวาร์ปออก (เช่นสคริปต์อื่นพากลับ Lobby)
@@ -2191,6 +2432,8 @@ task.spawn(function()
                 webhook_sent = false
                 current_match_id = nil
                 GAME_RESULT = nil
+                dungeon_start_res = nil
+                pcall(build_dungeon)
             end
         end)
         if results_gui.Enabled then
