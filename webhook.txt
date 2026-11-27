@@ -11,7 +11,7 @@ local SYNC_INTERVAL = 5                                     -- ส่งข้�
 local SHOW_ALL_INVENTORY = true        -- (Discord) true = แสดงไอเทมทั้งหมดในกระเป๋า
 local TEST_ON_EXECUTE = false          -- (Discord) true = ส่งข้อความทดสอบทันทีที่รัน
 local AUTO_RERUN = true               -- true = หลังวาร์ปเข้าด่าน/กลับ Lobby ให้สคริปต์รันตัวเองใหม่อัตโนมัติ (v2.0)
-local SCRIPT_VERSION = "aa-webhook-3.13"
+local SCRIPT_VERSION = "aa-webhook-3.22"
 print("[AA Tracker] เริ่มทำงาน " .. SCRIPT_VERSION .. " — ถ้าเห็นข้อความนี้แปลว่าสคริปต์รันได้")
 
 -- ค่าที่ส่งต่อมาจากรอบก่อนวาร์ป (ตอนสคริปต์รันตัวเองใหม่หลังวาร์ป) จะทับค่าด้านบน
@@ -58,6 +58,8 @@ local Maps = Loader.load_data(script, "Maps")
 local Units = Loader.load_data(script, "Units")
 local WeatherData = nil
 pcall(function() WeatherData = Loader.load_data(script, "Weather") end)
+local DefensesData = nil
+pcall(function() DefensesData = Loader.load_data(script, "Defenses") end)
 
 local ItemSellCore = nil
 pcall(function()
@@ -460,9 +462,17 @@ local function unique_category(info, u_item)
         if data._unique_portal_data then return "portals", data._unique_portal_data.portal_depth end
         if data._unique_skin_data then return "skins" end
         if data._unique_charm_data then return "Charm" end
+        if data._unique_defense_data then return "Defense" end
         if data._unique_relic_data then return "Relic" end
         if data._unique_artifact_data then return "Artifact" end
         if data._unique_rune_data then return "Rune" end
+        -- เผื่อชื่อคีย์ในเกมเป็นชื่ออื่นที่มีคำว่า defense
+        for k in pairs(data) do
+            if string.find(string.lower(tostring(k)), "defense", 1, true) then return "Defense" end
+        end
+    end
+    if type(info) == "table" and type(info.item_group) == "string" and string.find(string.lower(info.item_group), "defense", 1, true) then
+        return "Defense"
     end
     return "items"
 end
@@ -556,6 +566,55 @@ local function portal_details(ud, info)
     return lanes, mods
 end
 
+-- v3.15: ข้อมูลดิบของด่าน (LevelData + GameModifiers + ป้ายบนจอ "Level Modifiers") ไว้หาชื่อบัฟ/ดีบัฟ
+local last_level_probe = 0
+local function build_level_probe()
+    if Loader.IsLobby or (os.time() - last_level_probe) < 180 then return nil end
+    last_level_probe = os.time()
+    local function dump(v, depth)
+        local t = typeof(v)
+        if t == "string" then return #v > 100 and string.sub(v, 1, 100) or v end
+        if t == "number" or t == "boolean" then return v end
+        if t == "Instance" then return "<" .. v.ClassName .. ":" .. v.Name .. ">" end
+        if t ~= "table" then return "<" .. t .. ">" end
+        if depth <= 0 then return "<table>" end
+        local o, n = {}, 0
+        for k, x in pairs(v) do n = n + 1 if n > 50 then break end o[tostring(k)] = dump(x, depth - 1) end
+        return o
+    end
+    local p = {}
+    pcall(function() p.level_data = dump(Loader.LevelData, 3) end)
+    pcall(function()
+        local gm = workspace._DATA.GameModifiers
+        local list = {}
+        for _, c in ipairs(gm:GetDescendants()) do
+            if #list > 80 then break end
+            local ok, val = pcall(function() return c.Value end)
+            table.insert(list, c:GetFullName() .. " [" .. c.ClassName .. "] = " .. (ok and tostring(val) or "-"))
+        end
+        p.game_modifiers = list
+        p.gm_attrs = dump(gm:GetAttributes(), 2)
+    end)
+    pcall(function() p.data_attrs = dump(workspace._DATA:GetAttributes(), 2) end)
+    -- ป้ายบนจอที่มีคำว่า Modifier (กล่อง Level info)
+    pcall(function()
+        local texts = {}
+        for _, g in ipairs(LocalPlayer.PlayerGui:GetChildren()) do
+            if g:IsA("ScreenGui") then
+                for _, d in ipairs(g:GetDescendants()) do
+                    if #texts > 60 then break end
+                    if (d:IsA("TextLabel") or d:IsA("ImageLabel")) and string.find(string.lower(d:GetFullName()), "modif", 1, true) then
+                        table.insert(texts, d:GetFullName() .. " = " .. (d:IsA("TextLabel") and d.Text or d.Image))
+                    end
+                end
+            end
+        end
+        p.gui_modifiers = texts
+    end)
+    local ok, json = pcall(function() return HttpService:JSONEncode(p) end)
+    return ok and json or nil
+end
+
 -- v3.13: ส่งโครงข้อมูลดิบของประตูไว้ให้แอดมินตรวจ (ไม่เกิน 2 นาทีครั้ง, สูงสุด 3 บาน)
 local last_portal_probe = 0
 local function build_portal_probe()
@@ -586,6 +645,287 @@ local function build_portal_probe()
     return ok and json or nil
 end
 
+-- v3.22: แกะรายละเอียดของป้องกันจากโครงสร้างจริงในเกม (_unique_defense_data: _e, g, d, x + Data.Defenses + Units)
+local DEF_GRADE_INDEX = {
+    ["C-"] = 0, ["C"] = 1, ["C+"] = 2,
+    ["B-"] = 3, ["B"] = 4, ["B+"] = 5,
+    ["A-"] = 6, ["A"] = 7, ["A+"] = 8,
+    ["S-"] = 9, ["S"] = 10, ["S+"] = 11,
+    ["SS"] = 12, ["SSS"] = 13,
+}
+
+local function clean_richtext(s)
+    if type(s) ~= "string" then return nil end
+    local out = string.gsub(s, "<[^>]+>", "")
+    out = string.gsub(out, "%s*%(Wears down with use.*$", "")
+    out = string.gsub(out, "^%+(%u)", "%1")
+    out = string.gsub(out, "%s+", " ")
+    out = string.match(out, "^%s*(.-)%s*$")
+    return (out and out ~= "") and out or nil
+end
+
+local function def_extract_pair(tbl)
+    if type(tbl) ~= "table" then return nil, nil end
+    if tonumber(tbl[1]) and tonumber(tbl[2]) then return tonumber(tbl[1]), tonumber(tbl[2]) end
+    if tonumber(tbl.min) and tonumber(tbl.max) then return tonumber(tbl.min), tonumber(tbl.max) end
+    for _, k in ipairs({ "value", "values", "range", "amount", "scale", "mult" }) do
+        local sub = tbl[k]
+        if type(sub) == "table" and tonumber(sub[1]) and tonumber(sub[2]) then
+            return tonumber(sub[1]), tonumber(sub[2])
+        end
+    end
+    return nil, nil
+end
+
+local function def_stat_kind(raw_key, text, idx)
+    local lk = string.lower(tostring(raw_key or ""))
+    if string.find(lk, "cooldown", 1, true) or string.find(lk, "spa", 1, true) then return "cooldown", true end
+    if string.find(lk, "upgrade", 1, true) then return "upgrade_cost", true end
+    if string.find(lk, "place", 1, true) then return "place_cost", true end
+    if string.find(lk, "money", 1, true) or string.find(lk, "kill", 1, true) or string.find(lk, "yen", 1, true) or string.find(lk, "cash", 1, true) then return "kill_money", false end
+    if string.find(lk, "range", 1, true) then return "range", false end
+    if string.find(lk, "damage", 1, true) or string.find(lk, "dmg", 1, true) or string.find(lk, "potency", 1, true) then return "damage", false end
+    -- fallback: เดาจากคำอธิบาย template ใน Data.Defenses เช่น "Units in range get {1} Upgrade Cost and {2} Kill Money."
+    if type(text) == "string" then
+        local pat = "{" .. tostring(idx) .. "}%s*([%a%s]+)"
+        local phrase = string.lower(string.match(text, pat) or text)
+        if string.find(phrase, "cooldown", 1, true) then return "cooldown", true end
+        if string.find(phrase, "upgrade", 1, true) then return "upgrade_cost", true end
+        if string.find(phrase, "kill money", 1, true) or string.find(phrase, "money", 1, true) then return "kill_money", false end
+        if string.find(phrase, "place", 1, true) then return "place_cost", true end
+        if string.find(phrase, "range", 1, true) then return "range", false end
+        if string.find(phrase, "damage", 1, true) then return "damage", false end
+    end
+    return (raw_key and tostring(raw_key) ~= "") and tostring(raw_key) or ("stat_" .. tostring(idx)), false
+end
+
+local function defense_details(u_item, ud, info)
+    local dd = nil
+    if type(ud) == "table" then
+        dd = type(ud._unique_defense_data) == "table" and ud._unique_defense_data or nil
+        if not dd then
+            for k, v in pairs(ud) do
+                if type(v) == "table" and string.find(string.lower(tostring(k)), "defense", 1, true) then
+                    dd = v
+                    break
+                end
+            end
+        end
+    end
+    local src = dd or ud or {}
+    local def_id = (type(info) == "table" and type(info.usage) == "table" and info.usage._defense_unit) or u_item.item_id
+    local def_cfg = (type(DefensesData) == "table" and def_id) and DefensesData[def_id] or nil
+    local def_unit = (type(Units) == "table" and def_id) and Units[def_id] or nil
+
+    local eq = src._e or src.equipped
+    local equipped = (eq == true) or (type(eq) == "number" and eq > 0) or (type(eq) == "string" and eq ~= "") or nil
+    local grade = (type(src.g) == "string" and src.g ~= "" and src.g) or (type(src.grade) == "string" and src.grade ~= "" and src.grade) or nil
+    local durability = tonumber(src.d)
+    if durability == nil then durability = tonumber(src.durability) end
+    local maxDurability = (type(def_cfg) == "table" and type(def_cfg.durability) == "table" and tonumber(def_cfg.durability.max)) or nil
+    local range = (type(def_unit) == "table" and tonumber(def_unit.range)) or nil
+    local desc = clean_richtext(type(info) == "table" and (info.description or info.desc) or nil)
+
+    -- เลเวลของป้องกัน: เกมเก็บ XP ไว้ที่ src.x (คำนวณด้วย UnitServiceCore.calculate_level สูงสุด Lv.50)
+    local level = tonumber(src.level)
+    local xp = tonumber(src.x)
+    if not level and xp and UnitServiceCore and UnitServiceCore.calculate_level and def_id then
+        local ok, lv = pcall(UnitServiceCore.calculate_level, def_id, xp)
+        if ok and tonumber(lv) then
+            level = math.max(1, math.min(50, math.floor(tonumber(lv))))
+        end
+    end
+
+    -- คำนวณ roll % และค่าสเตตัสตามเกรด (B+ = 5/13 = 38%, A = 7/13 = 54%)
+    local g_idx = grade and DEF_GRADE_INDEX[string.upper(grade)] or nil
+    local t = g_idx and (g_idx / 13) or 0.5
+    local roll = g_idx and math.floor(t * 100 + 0.5) or nil
+    local stats = {}
+
+    if type(def_cfg) == "table" then
+        -- 1) ออร่าบัฟ (War Drum, Ore Cart, Watchtower, Sun Lamp, Whetstone)
+        if type(def_cfg.aura) == "table" then
+            for idx, a in ipairs(def_cfg.aura) do
+                if type(a) == "table" then
+                    local lo, hi = def_extract_pair(a)
+                    local raw_val = lo and hi and (lo + (hi - lo) * t) or tonumber(a.value) or tonumber(a.amount)
+                    if raw_val then
+                        local st_type, neg = def_stat_kind(a.stat or a.type or a.kind or a.buff or a.name, def_cfg.text, idx)
+                        local pct = (math.abs(raw_val) <= 2) and (raw_val * 100) or raw_val
+                        local val = math.floor(math.abs(pct) + 0.5)
+                        if neg then val = -val elseif pct < 0 then val = -val end
+                        table.insert(stats, { type = st_type, value = val, roll = roll })
+                    end
+                end
+            end
+        end
+        -- 2) ส่วนลดค่าวางยูนิต (Ore Cart)
+        if type(def_cfg.placement_cost) == "table" then
+            local lo, hi = def_extract_pair(def_cfg.placement_cost)
+            if lo and hi then
+                local val = -math.floor(math.abs(lo + (hi - lo) * t) * 100 + 0.5)
+                table.insert(stats, { type = "place_cost", value = val, roll = roll })
+            end
+        end
+        -- 3) ระยะผลักศัตรู (Bamboo Barricade)
+        if type(def_cfg.knockback) == "table" then
+            local lo, hi = def_extract_pair(def_cfg.knockback)
+            if lo and hi then
+                local val = math.floor((lo + (hi - lo) * t) * 10 + 0.5) / 10
+                table.insert(stats, { type = "knockback", value = val, unit = "studs", roll = roll })
+            end
+        end
+        -- 4) ตัวคูณดาเมจ (Spike Trap, Wisteria Incense)
+        if type(def_cfg.damage) == "table" then
+            local lo, hi = def_extract_pair(def_cfg.damage)
+            if lo and hi then
+                local val = math.floor((lo + (hi - lo) * t) * 100 + 0.5) / 100
+                table.insert(stats, { type = "damage_mul", value = val, unit = "x", roll = roll })
+            end
+        end
+        -- 5) ศาลเจ้า Shrine (Dawn Coins + บัฟศัตรู)
+        if type(def_cfg.blessing) == "table" then
+            local b = def_cfg.blessing
+            if type(b.reward) == "table" then
+                local lo, hi = def_extract_pair(b.reward)
+                if lo and hi then
+                    local val = math.floor((lo + (hi - lo) * t) + 0.5)
+                    table.insert(stats, { type = "dawn_coins", value = val, unit = "flat", roll = roll })
+                end
+            end
+            if tonumber(b.value) and type(b.stat) == "string" then
+                table.insert(stats, { type = "enemy_" .. string.lower(b.stat), value = math.floor(tonumber(b.value) * 100 + 0.5) })
+            end
+            if tonumber(b.health) then
+                table.insert(stats, { type = "enemy_health", value = math.floor(tonumber(b.health) * 100 + 0.5) })
+            end
+        end
+    end
+
+    return {
+        equipped = equipped,
+        level = level,
+        grade = grade,
+        durability = durability,
+        maxDurability = maxDurability,
+        range = range,
+        desc = desc,
+        defenseStats = (#stats > 0) and stats or nil,
+    }
+end
+
+-- v3.21: ข้อมูลดิบของป้องกันในกระเป๋า (Defense Analysis / Durability / Grade) ไว้ให้แอดมินตรวจโครงสร้างจริงในเกม
+-- ส่งไม่เกิน 3 นาทีครั้ง • เฉพาะแอดมิน ไม่ส่งออกหน้าลูกค้า/สาธารณะ
+local last_defense_probe = 0
+local function build_defense_probe()
+    if (os.time() - last_defense_probe) < 180 then return nil end
+    last_defense_probe = os.time()
+    local function dump(v, depth)
+        local t = typeof(v)
+        if t == "string" then return #v > 140 and string.sub(v, 1, 140) or v end
+        if t == "number" or t == "boolean" then return v end
+        if t == "Instance" then return "<" .. v.ClassName .. ":" .. v.Name .. ">" end
+        if t == "function" then return "<fn>" end
+        if t ~= "table" then return "<" .. t .. ">" end
+        if depth <= 0 then return "<table>" end
+        local o, n = {}, 0
+        for k, x in pairs(v) do n = n + 1 if n > 50 then o["..."] = "more" break end o[tostring(k)] = dump(x, depth - 1) end
+        return o
+    end
+    local p = { defenses = {}, unknown_uniques = {}, inv_keys = {}, modules = {}, gui_texts = {} }
+    pcall(function()
+        local inv_data = GUIService.session.inventory.inventory_profile_data
+        if type(inv_data) == "table" then
+            for k, v in pairs(inv_data) do
+                table.insert(p.inv_keys, tostring(k) .. ":" .. type(v))
+                if string.find(string.lower(tostring(k)), "defense", 1, true) then
+                    p["inv_" .. tostring(k)] = dump(v, 4)
+                end
+            end
+            for _, u in pairs(inv_data.unique_items or {}) do
+                if type(u) == "table" then
+                    local info = Items[u.item_id]
+                    local cat = unique_category(info, u)
+                    if cat == "Defense" and #p.defenses < 5 then
+                        table.insert(p.defenses, { item_id = tostring(u.item_id), raw = dump(u, 5), info = dump(info, 3) })
+                    elseif cat == "items" and #p.unknown_uniques < 5 then
+                        -- เผื่อชื่อคีย์ในเกมไม่ได้มีคำว่า defense จะได้เห็นโครงสร้างของ unique_items ที่ไม่รู้จักด้วย
+                        table.insert(p.unknown_uniques, { item_id = tostring(u.item_id), raw = dump(u, 4), info = dump(info, 2) })
+                    end
+                end
+            end
+        end
+    end)
+    -- ตรวจคีย์ใน session / profile_data ที่มีคำว่า defense
+    pcall(function()
+        local sess = GUIService.session
+        if type(sess) == "table" then
+            for k, v in pairs(sess) do
+                if string.find(string.lower(tostring(k)), "defense", 1, true) then
+                    p["sess_" .. tostring(k)] = dump(v, 3)
+                end
+            end
+        end
+    end)
+    -- หา ModuleScript ที่เกี่ยวกับ Defense ใน ReplicatedStorage
+    pcall(function()
+        local mods = {}
+        local req_count = 0
+        for _, d in ipairs(game:GetService("ReplicatedStorage"):GetDescendants()) do
+            if #mods >= 60 then break end
+            if d:IsA("ModuleScript") then
+                local n = string.lower(d.Name)
+                if string.find(n, "defense", 1, true) or string.find(n, "barricade", 1, true) or string.find(n, "scarlet", 1, true) then
+                    table.insert(mods, d:GetFullName())
+                    if req_count < 3 and string.find(d:GetFullName(), "Data", 1, true) then
+                        req_count = req_count + 1
+                        local ok, t = pcall(require, d)
+                        p["mod_" .. d.Name] = ok and dump(t, 5) or ("<require failed: " .. tostring(t) .. ">")
+                    end
+                end
+            end
+        end
+        p.modules = mods
+    end)
+    -- ข้อความบนจอ (ถ้าหน้าต่าง Defense Analysis เปิดอยู่)
+    pcall(function()
+        local texts = {}
+        for _, g in ipairs(LocalPlayer.PlayerGui:GetChildren()) do
+            if g:IsA("ScreenGui") then
+                for _, d in ipairs(g:GetDescendants()) do
+                    if #texts >= 60 then break end
+                    if d:IsA("TextLabel") and d.Text and d.Text ~= "" then
+                        local tx = string.lower(d.Text)
+                        local fn = string.lower(d:GetFullName())
+                        if string.find(tx, "defense analysis", 1, true) or string.find(tx, "scarlet ore", 1, true)
+                            or string.find(tx, "wears down", 1, true) or string.find(fn, "defense", 1, true) then
+                            table.insert(texts, d:GetFullName() .. " = " .. d.Text)
+                        end
+                    end
+                end
+            end
+        end
+        p.gui_texts = texts
+    end)
+    if #p.defenses == 0 and #p.unknown_uniques == 0 and #p.modules == 0 and #p.gui_texts == 0 then return nil end
+    local ok, json = pcall(function() return HttpService:JSONEncode(p) end)
+    return ok and json or nil
+end
+
+-- v3.19+: stats ที่สุ่มได้ (ตัวคูณ เช่น 1.1986 = +19.86%) / Worthiness (stat_luck, เต็ม 400) / kill / takedowns / Limit Break
+local function unit_extra(u)
+    local out = {}
+    if type(u.trait_stats) == "table" then
+        local function r4(x) x = tonumber(x) return x and math.floor(x * 10000 + 0.5) / 10000 or nil end
+        out.stats = { potency = r4(u.trait_stats.potency_stat), speed = r4(u.trait_stats.speed_stat), range = r4(u.trait_stats.range_stat) }
+    end
+    out.worth = tonumber(u.stat_luck)
+    out.kills = tonumber(u.total_kills)
+    out.takedowns = tonumber(u.total_takedowns)
+    pcall(function() out.limitBreak = tonumber(u.further_modifiers.limit_break.current_limit_break) end)
+    return out
+end
+
 local function build_inventory()
     local inv_data = GUIService.session.inventory.inventory_profile_data
     local inv = { units = {}, items = {}, skins = {}, portals = {} }
@@ -598,6 +938,7 @@ local function build_inventory()
                 name = (info and info.name) or tostring(item_id),
                 rarity = info and info.rarity and tostring(info.rarity) or nil,
                 count = count,
+                group = info and info.item_group and tostring(info.item_group) or nil, -- v3.16: หมวดของเกม (ใช้แยกสกิน)
             })
         end
     end
@@ -638,6 +979,16 @@ local function build_inventory()
                     end
                     entry.buffs = buffs
                 end
+            elseif cat == "Defense" then
+                local det = defense_details(u_item, ud, info)
+                if det.equipped then entry.equipped = true end
+                if det.level ~= nil then entry.level = det.level end
+                if det.grade ~= nil then entry.grade = det.grade end
+                if det.durability ~= nil then entry.durability = det.durability end
+                if det.maxDurability ~= nil then entry.maxDurability = det.maxDurability end
+                if det.range ~= nil then entry.range = det.range end
+                if det.desc ~= nil then entry.desc = det.desc end
+                if det.defenseStats ~= nil then entry.defenseStats = det.defenseStats end
             end
         end)
         table.insert(inv[cat], entry)
@@ -649,7 +1000,9 @@ local function build_inventory()
             for k, u in pairs(units_tbl) do
                 if type(u) == "table" then
                     local u_info = Units[u.unit_id]
+                    local ex = unit_extra(u)
                     table.insert(inv.units, {
+                        stats = ex.stats, worth = ex.worth, kills = ex.kills, takedowns = ex.takedowns, limitBreak = ex.limitBreak, -- v3.20
                         id = tostring(u.uuid or k),
                         name = (u_info and u_info.name) or tostring(u.unit_id or "Unknown"),
                         rarity = u_info and u_info.rarity and tostring(u_info.rarity) or nil,
@@ -685,7 +1038,13 @@ local function build_team()
             end
             if type(u) == "table" then
                 local u_info = Units[u.unit_id]
+                local ex = unit_extra(u)
                 table.insert(team, {
+                    stats = ex.stats,
+                    worth = ex.worth,
+                    kills = ex.kills,
+                    takedowns = ex.takedowns,
+                    limitBreak = ex.limitBreak,
                     slot = slot_num, -- ช่องที่ใส่ในเกม (1-6)
                     unitId = u.unit_id and tostring(u.unit_id) or nil,
                     name = (u_info and u_info.name) or tostring(u.unit_id),
@@ -698,6 +1057,112 @@ local function build_team()
         end
     end)
     return team
+end
+
+-- v3.17: ข้อมูลดิบของยูนิตในทีม (stats ที่สุ่มได้ / Worthiness / kill / เลเวล / Limit Break) ไว้ให้แอดมินดูว่าเกมเก็บไว้ตรงไหน
+-- ส่งไม่เกิน 3 นาทีครั้ง • เฉพาะยูนิตที่ใส่ในทีม • ไม่มีข้อมูลบัญชี/รหัสผ่านใดๆ
+local last_unit_probe = 0
+local function build_unit_probe()
+    if (os.time() - last_unit_probe) < 180 then return nil end
+    last_unit_probe = os.time()
+    local function dump(v, depth)
+        local t = typeof(v)
+        if t == "string" then return #v > 120 and string.sub(v, 1, 120) or v end
+        if t == "number" or t == "boolean" then return v end
+        if t == "Instance" then return "<" .. v.ClassName .. ":" .. v.Name .. ">" end
+        if t == "function" then return "<fn>" end
+        if t ~= "table" then return "<" .. t .. ">" end
+        if depth <= 0 then return "<table>" end
+        local o, n = {}, 0
+        for k, x in pairs(v) do n = n + 1 if n > 60 then o["..."] = "more" break end o[tostring(k)] = dump(x, depth - 1) end
+        return o
+    end
+    local p = { units = {} }
+    pcall(function()
+        local col_data, units_tbl = get_collection()
+        for slot_num = 1, TEAM_SLOTS do
+            local slot = tostring(slot_num)
+            local u = nil
+            if UnitCollectionServiceClient and UnitCollectionServiceClient.get_unit_in_equipped_slot then
+                local ok, _, unit = pcall(UnitCollectionServiceClient.get_unit_in_equipped_slot, slot)
+                if ok then u = unit end
+            end
+            if not u and col_data and type(col_data.equipped_units) == "table" and type(units_tbl) == "table" then
+                local uuid = col_data.equipped_units[slot] or col_data.equipped_units[slot_num]
+                u = uuid and units_tbl[uuid]
+            end
+            if type(u) == "table" then
+                local info = Units[u.unit_id]
+                local slim = {}
+                if type(info) == "table" then
+                    for k, x in pairs(info) do
+                        local lk = string.lower(tostring(k))
+                        if string.find(lk, "stat", 1, true) or string.find(lk, "damage", 1, true) or string.find(lk, "range", 1, true)
+                            or string.find(lk, "cooldown", 1, true) or string.find(lk, "spa", 1, true) or string.find(lk, "attack", 1, true)
+                            or string.find(lk, "worth", 1, true) or string.find(lk, "upgrade", 1, true) or lk == "name" or lk == "rarity" then
+                            slim[tostring(k)] = dump(x, 2)
+                        end
+                    end
+                end
+                table.insert(p.units, { slot = slot_num, raw = dump(u, 4), info = slim })
+            end
+        end
+    end)
+    -- ฟังก์ชันของบริการยูนิตในเกม (ชื่ออย่างเดียว) — หาตัวคำนวณ stats/Worthiness
+    pcall(function()
+        local fns = {}
+        if type(UnitCollectionServiceClient) == "table" then
+            for k, x in pairs(UnitCollectionServiceClient) do if #fns < 80 then table.insert(fns, tostring(k) .. ":" .. type(x)) end end
+        end
+        p.collection_fns = fns
+    end)
+    -- โมดูลในเกมที่ชื่อเกี่ยวกับ stats / worth / reroll / kill
+    pcall(function()
+        local mods = {}
+        for _, d in ipairs(game:GetService("ReplicatedStorage"):GetDescendants()) do
+            if #mods >= 80 then break end
+            if d:IsA("ModuleScript") then
+                local n = string.lower(d.Name)
+                if string.find(n, "stat", 1, true) or string.find(n, "worth", 1, true) or string.find(n, "reroll", 1, true) or string.find(n, "kill", 1, true) or string.find(n, "potential", 1, true) then
+                    table.insert(mods, d:GetFullName())
+                end
+            end
+        end
+        p.modules = mods
+    end)
+    -- v3.18: ตารางเกรด stats ของเกม (SS / S+ / ...) — ใช้แปลงค่าที่สุ่มได้เป็นเกรดบนเว็บ
+    pcall(function()
+        local src = game:GetService("ReplicatedStorage"):FindFirstChild("src")
+        local data = src and src:FindFirstChild("Data")
+        for _, nm in ipairs({ "StatRerollOdds", "TraitStats" }) do
+            local m = data and data:FindFirstChild(nm)
+            if m and m:IsA("ModuleScript") then
+                local ok, t = pcall(require, m)
+                p["mod_" .. nm] = ok and dump(t, 4) or ("<require failed: " .. tostring(t) .. ">")
+            end
+        end
+    end)
+    -- ข้อความบนจอที่เกี่ยวกับ Worthiness / Unit Stats (ถ้าหน้าต่างยูนิตเปิดอยู่)
+    pcall(function()
+        local texts = {}
+        for _, g in ipairs(LocalPlayer.PlayerGui:GetChildren()) do
+            if g:IsA("ScreenGui") then
+                for _, d in ipairs(g:GetDescendants()) do
+                    if #texts > 120 then break end
+                    if d:IsA("TextLabel") then
+                        local tx = string.lower(d.Text or "")
+                        local fn = d:GetFullName()
+                        if string.find(fn, "StatReroll", 1, true) or string.find(fn, "UnitExtraInfoUI", 1, true) or string.find(tx, "worth", 1, true) or string.find(tx, "unit stats", 1, true) then
+                            table.insert(texts, d:GetFullName() .. " = " .. d.Text)
+                        end
+                    end
+                end
+            end
+        end
+        p.gui_texts = texts
+    end)
+    local ok, json = pcall(function() return HttpService:JSONEncode(p) end)
+    return ok and json or nil
 end
 
 -- รูปปกแมพ: เกมเก็บไว้ที่ Loader.get_assets_path().MapIcons[<รหัสแมพ>].main.Image (รูปเดียวกับหน้าเลือกด่าน)
@@ -789,6 +1254,26 @@ local function build_status()
             st.portalTier = tonumber(level_data._portal_depth)
             st.portalLanes = tonumber(level_data._portal_lanes)
         end
+    end)
+    -- v3.15: บัฟ/ดีบัฟของด่าน (Level Modifiers เช่น Daily Challenge) — ทุกค่าในโฟลเดอร์ GameModifiers ของเกม
+    pcall(function()
+        local data = workspace:FindFirstChild("_DATA")
+        local gm = data and data:FindFirstChild("GameModifiers")
+        if not gm then return end
+        local mods = {}
+        local function add(name, v)
+            if #mods >= 30 then return end
+            local t = typeof(v)
+            if t == "number" then table.insert(mods, { id = tostring(name), value = math.floor(v * 1000 + 0.5) / 1000 })
+            elseif t == "boolean" then table.insert(mods, { id = tostring(name), value = v })
+            elseif t == "string" and v ~= "" then table.insert(mods, { id = tostring(name), value = string.sub(v, 1, 40) }) end
+        end
+        for _, c in ipairs(gm:GetChildren()) do
+            local ok, v = pcall(function() return c.Value end)
+            if ok then add(c.Name, v) end
+        end
+        for k, v in pairs(gm:GetAttributes()) do add(k, v) end
+        st.modifiers = mods
     end)
     local boss_name, boss_hp = boss_info()
     if boss_hp then
@@ -1054,8 +1539,14 @@ local function send_website(match)
         }
         local okd, dun = pcall(build_dungeon)
         if okd and dun then p.dungeon = dun end
+        local oklp, lprobe = pcall(build_level_probe)
+        if oklp and lprobe then p.levelProbe = lprobe end
+        local okup, uprobe = pcall(build_unit_probe)
+        if okup and uprobe then p.unitProbe = uprobe end
         local okpp, pprobe = pcall(build_portal_probe)
         if okpp and pprobe then p.portalProbe = pprobe end
+        local okdp, dprobe = pcall(build_defense_probe)
+        if okdp and dprobe then p.defenseProbe = dprobe end
         local okp, probe = pcall(build_dungeon_probe)
         if okp and probe then p.dungeonProbe = probe end
         if match then p.match = match end
@@ -1202,19 +1693,64 @@ end
 -- v3.3: แมตช์ที่ค้างนับของดรอป (เช่น สคริปต์อื่นพากลับ Lobby ทันทีตอนจบเกม) → นับต่อตอนสคริปต์รันใหม่
 -- ไอเทมเข้ากระเป๋าครบแล้วตอนอยู่ Lobby จึงนับได้ครบ
 local FINISH_MAX_AGE = 15 * 60 -- ค้างเกิน 15 นาที (อาจเล่นด่านอื่นไปแล้ว) = ส่งโดยไม่นับของ กันนับของปนกัน
-local function finish_pending_drops()
+-- v3.14: รวมรายการของดรอป (ชื่อ+Tier เดียวกัน = บวกจำนวน)
+local function merge_rewards(a, b)
+    local out, idx = {}, {}
+    for _, list in ipairs({ a or {}, b or {} }) do
+        for _, r in ipairs(list) do
+            local k = tostring(r.name) .. "|" .. tostring(r.tier or "")
+            if idx[k] then
+                out[idx[k]].amount = (tonumber(out[idx[k]].amount) or 0) + (tonumber(r.amount) or 0)
+            else
+                table.insert(out, { name = r.name, amount = r.amount, rarity = r.rarity, tier = r.tier, group = r.group })
+                idx[k] = #out
+            end
+        end
+    end
+    return out
+end
+
+-- v3.14: ดันเจี้ยน — ของจากการเปิดหีบ (CHEST → OPEN) เข้ากระเป๋า "หลัง" จบห้อง (ตอนเลือกทางห้องถัดไป / หลังห้อง Depth 20)
+-- จึงฝากรายการ "นับเพิ่มทีหลัง" (late) ไว้ แล้วนับต่อตอนเริ่มห้องถัดไป หรือตอนสคริปต์รันใหม่หลังวาร์ป
+local LATE_MAX_AGE = 30 * 60
+local function is_dungeon_match(m)
+    return string.find(string.lower(tostring(m.act or "") .. " " .. tostring(m.mode or "") .. " " .. tostring(m.map or "")), "dungeon", 1, true) ~= nil
+end
+local function queue_late_drops(m)
+    local ok, after = pcall(function() return compact_snapshot(take_snapshot()) end)
+    if not ok then return end
+    table.insert(pending, {
+        id = m.id, map = m.map, act = m.act, mode = m.mode, result = m.result, wave = m.wave,
+        image = m.image, durationSec = m.durationSec, endedAt = m.endedAt,
+        rewards = m.rewards or {}, needs_drops = true, late = true, before = after,
+    })
+    while #pending > PENDING_MAX do table.remove(pending, 1) end
+    save_pending()
+end
+
+local function finish_pending_drops(snap)
     local changed = false
     for _, m in ipairs(pending) do
         if m.needs_drops then
+            local now_snap = snap
             local ok, drops = pcall(function()
-                if (os.time() - (tonumber(m.endedAt) or 0)) > FINISH_MAX_AGE or type(m.before) ~= "table" then return {} end
-                return calculate_drops(m.before, take_snapshot())
+                local max_age = m.late and LATE_MAX_AGE or FINISH_MAX_AGE
+                if (os.time() - (tonumber(m.endedAt) or 0)) > max_age or type(m.before) ~= "table" then return {} end
+                now_snap = now_snap or take_snapshot()
+                return calculate_drops(m.before, now_snap)
             end)
-            m.rewards = drops_to_rewards(ok and drops or {})
+            local got = drops_to_rewards(ok and drops or {})
+            if m.late then
+                m.rewards = merge_rewards(m.rewards, got)
+                print("[AA Tracker] ของจากหีบดันเจี้ยน (" .. tostring(m.act) .. ") เพิ่ม " .. #got .. " รายการ")
+            else
+                m.rewards = got
+                print("[AA Tracker] นับของดรอปของแมตช์ที่ค้าง (" .. tostring(m.map) .. ") ได้ " .. #m.rewards .. " รายการ")
+            end
             m.needs_drops = nil
             m.before = nil
+            m.late = nil
             changed = true
-            print("[AA Tracker] นับของดรอปของแมตช์ที่ค้าง (" .. tostring(m.map) .. ") ได้ " .. #m.rewards .. " รายการ")
         end
     end
     if changed then save_pending() end
@@ -1560,6 +2096,7 @@ local function finish_and_send()
     if not okh then warn("[AA Tracker] ส่ง Discord ไม่สำเร็จ (ยังส่งเข้าเว็บต่อ):", herr) end
     print("[AA Tracker] ของดรอปตานี้", #m.rewards, "รายการ → ส่งเข้าเว็บ")
     send_match(m)
+    if is_dungeon_match(m) then queue_late_drops(m) end
 end
 
 -- reason: "results" = เกมแจ้งจบด่าน/หน้าสรุปผลขึ้น, "teleport" = กำลังวาร์ปออก (เช่นสคริปต์อื่นพากลับ Lobby)
@@ -1643,9 +2180,12 @@ task.spawn(function()
             if results_gui.Enabled then
                 on_match_finished("results")
             else
-                -- เริ่มรอบใหม่ (เช่นกด Replay)
+                -- เริ่มรอบใหม่ (เช่นกด Replay / ห้องดันเจี้ยนถัดไป)
                 task.wait(1)
-                before_snapshot = take_snapshot()
+                local snap = take_snapshot()
+                -- v3.14: ของจากหีบที่เปิดระหว่างรอ → นับให้ห้องก่อนหน้า แล้วส่งอัปเดต
+                pcall(function() if finish_pending_drops(snap) then flush_pending() end end)
+                before_snapshot = snap
                 match_start = os.time()
                 MATCH_STARTED_AT = match_start
                 webhook_sent = false
