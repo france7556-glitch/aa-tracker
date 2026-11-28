@@ -11,7 +11,7 @@ local SYNC_INTERVAL = 5                                     -- ส่งข้�
 local SHOW_ALL_INVENTORY = true        -- (Discord) true = แสดงไอเทมทั้งหมดในกระเป๋า
 local TEST_ON_EXECUTE = false          -- (Discord) true = ส่งข้อความทดสอบทันทีที่รัน
 local AUTO_RERUN = true               -- true = หลังวาร์ปเข้าด่าน/กลับ Lobby ให้สคริปต์รันตัวเองใหม่อัตโนมัติ (v2.0)
-local SCRIPT_VERSION = "aa-webhook-3.25"
+local SCRIPT_VERSION = "aa-webhook-3.28"
 print("[AA Tracker] เริ่มทำงาน " .. SCRIPT_VERSION .. " — ถ้าเห็นข้อความนี้แปลว่าสคริปต์รันได้")
 
 -- ค่าที่ส่งต่อมาจากรอบก่อนวาร์ป (ตอนสคริปต์รันตัวเองใหม่หลังวาร์ป) จะทับค่าด้านบน
@@ -60,6 +60,13 @@ local WeatherData = nil
 pcall(function() WeatherData = Loader.load_data(script, "Weather") end)
 local DefensesData = nil
 pcall(function() DefensesData = Loader.load_data(script, "Defenses") end)
+local RelicsData = nil
+pcall(function()
+    for _, nm in ipairs({ "Relics", "RelicData", "Artifacts" }) do
+        local ok, d = pcall(Loader.load_data, script, nm)
+        if ok and type(d) == "table" then RelicsData = d break end
+    end
+end)
 
 local ItemSellCore = nil
 pcall(function()
@@ -563,7 +570,96 @@ local function portal_details(ud, info)
     end
     scan(ud, 0)
     if not lanes and type(info) == "table" then lanes = tonumber(info._portal_lanes or info.portal_lanes or info.lanes) end
-    return lanes, mods
+    -- v3.28: ตัวคูณความยาก (เช่น x208.6) + ระดับความยาก + ของดรอปของประตู (อ่านจาก _unique_portal_data หรือ Levels[level_id])
+    local difficulty = nil
+    local difficulty_scale = nil
+    local drops, seen_drop = {}, {}
+    pcall(function()
+        local pd = type(ud) == "table" and type(ud._unique_portal_data) == "table" and ud._unique_portal_data or nil
+        -- 1) ตัวคูณความยาก (ตัวเลข เช่น _portal_difficulty_scale / _portal_difficulty / difficulty_scale / enemy_health_scale)
+        local function pick_diff_scale(tbl)
+            if type(tbl) ~= "table" then return nil end
+            for _, k in ipairs({
+                "_portal_difficulty_scale", "portal_difficulty_scale", "difficulty_scale", "_difficulty_scale",
+                "_portal_difficulty", "portal_difficulty", "difficulty",
+                "_portal_enemy_health_scale", "enemy_health_scale", "health_scale", "_portal_hp_scale",
+            }) do
+                local n = tonumber(tbl[k])
+                if n and n > 0 then return n end
+            end
+            for k, v in pairs(tbl) do
+                local lk = string.lower(tostring(k))
+                local n = tonumber(v)
+                if n and n > 0 and (string.find(lk, "diff", 1, true) or string.find(lk, "health_scale", 1, true) or string.find(lk, "hp_scale", 1, true)) then
+                    return n
+                end
+            end
+            return nil
+        end
+        local raw_ds = pick_diff_scale(pd) or pick_diff_scale(ud) or pick_diff_scale(info)
+        if raw_ds then difficulty_scale = math.floor(raw_ds * 10 + 0.5) / 10 end
+
+        local raw_diff = (pd and (pd.difficulty or pd._portal_difficulty or pd.portal_difficulty))
+            or (type(ud) == "table" and (ud.difficulty or ud._portal_difficulty))
+            or (type(info) == "table" and (info.difficulty or info._portal_difficulty))
+        if type(raw_diff) == "string" and raw_diff ~= "" then difficulty = raw_diff end
+
+        local lvl_id = (pd and (pd.level_id or pd._portal_level or pd.portal_level or pd.level))
+            or (type(info) == "table" and (info._portal_level or info.level_id or info.level))
+        local lvl = lvl_id and type(Levels) == "table" and Levels[lvl_id] or nil
+        if not difficulty and type(lvl) == "table" and type(lvl.difficulty) == "string" and lvl.difficulty ~= "" then
+            difficulty = lvl.difficulty
+        end
+
+        local function push_drop(raw_id, note, is_unit)
+            if #drops >= 8 or not raw_id then return end
+            local id = tostring(raw_id)
+            if id == "" or seen_drop[id] then return end
+            seen_drop[id] = true
+            local u_inf = type(Units) == "table" and Units[id] or nil
+            local i_inf = type(Items) == "table" and Items[id] or nil
+            local unit_flag = is_unit or (u_inf ~= nil and i_inf == nil) or nil
+            local nm = (u_inf and u_inf.name) or (i_inf and i_inf.name) or id
+            local rar = (u_inf and u_inf.rarity) or (i_inf and i_inf.rarity) or nil
+            table.insert(drops, {
+                name = tostring(nm),
+                rarity = rar and tostring(rar) or nil,
+                note = (type(note) == "string" and note ~= "") and note or nil,
+                unit = unit_flag,
+            })
+        end
+
+        local function scan_rewards(tbl, note)
+            if type(tbl) ~= "table" then return end
+            for k, v in pairs(tbl) do
+                if type(v) == "string" then
+                    push_drop(v, note)
+                elseif type(v) == "table" then
+                    local rid = v.item_id or v.unit_id or v.id or v.reward or v.name
+                    local rnote = note
+                    if not rnote and tonumber(v.chance) then
+                        local ch = tonumber(v.chance)
+                        rnote = (ch <= 1) and (tostring(math.floor(ch * 1000 + 0.5) / 10) .. "%") or (tostring(ch) .. "%")
+                    end
+                    if rid then push_drop(rid, rnote, v.unit_id ~= nil) end
+                elseif type(k) == "string" and (v == true or tonumber(v)) then
+                    push_drop(k, note)
+                end
+            end
+        end
+
+        if type(lvl) == "table" then
+            scan_rewards(lvl.host_rewards, "โฮสต์")
+            scan_rewards(lvl.guaranteed_rewards, "การันตี")
+            scan_rewards(lvl.rewards)
+            scan_rewards(lvl.drops)
+        end
+        if type(info) == "table" then
+            scan_rewards(info.rewards)
+            scan_rewards(info.drops)
+        end
+    end)
+    return lanes, mods, difficulty, (#drops > 0 and drops or nil), difficulty_scale
 end
 
 -- v3.15: ข้อมูลดิบของด่าน (LevelData + GameModifiers + ป้ายบนจอ "Level Modifiers") ไว้หาชื่อบัฟ/ดีบัฟ
@@ -912,20 +1008,6 @@ local function build_defense_probe()
     return ok and json or nil
 end
 
--- v3.19+: stats ที่สุ่มได้ (ตัวคูณ เช่น 1.1986 = +19.86%) / Worthiness (stat_luck, เต็ม 400) / kill / takedowns / Limit Break
-local function unit_extra(u)
-    local out = {}
-    if type(u.trait_stats) == "table" then
-        local function r4(x) x = tonumber(x) return x and math.floor(x * 10000 + 0.5) / 10000 or nil end
-        out.stats = { potency = r4(u.trait_stats.potency_stat), speed = r4(u.trait_stats.speed_stat), range = r4(u.trait_stats.range_stat) }
-    end
-    out.worth = tonumber(u.stat_luck)
-    out.kills = tonumber(u.total_kills)
-    out.takedowns = tonumber(u.total_takedowns)
-    pcall(function() out.limitBreak = tonumber(u.further_modifiers.limit_break.current_limit_break) end)
-    return out
-end
-
 -- v3.24: แปลงรหัสรูปจากเกม (rbxassetid://, ?id=, หรือตัวเลขล้วน > 0) ให้ปลอดภัยและเป็นรูปแบบเดียวกัน
 local asset_icon_cache = {}
 local ASSET_INFO_FIELDS = { "image", "icon", "thumbnail", "icon_id", "Image", "Icon" }
@@ -996,6 +1078,341 @@ local function extract_asset_id(info, folder_name, key)
     return ok and res or nil
 end
 
+-- v3.26: แกะข้อมูล Relic ที่สวมใส่บนยูนิต (ชื่อ / ระดับ / เลเวล / สเตตัส / Passive / รูป)
+local RELIC_META_SKIP = {
+    _e = true, equipped = true, equipped_unit = true, equipped_to = true, unit = true, unit_uuid = true,
+    owner = true, owner_uuid = true, assigned_unit = true, level = true, lv = true, l = true,
+    xp = true, x = true, exp = true, uuid = true, id = true, item_id = true, rarity = true,
+    tier = true, locked = true, favorite = true, fav = true, slot = true, created_at = true,
+    timestamp = true, name = true, desc = true, description = true, passive = true, passive_desc = true,
+    icon = true, image = true, count = true, amount = true,
+}
+
+local function relic_push_stat(stats, seen, raw_type, raw_val, raw_label, raw_unit)
+    if #stats >= 12 then return end
+    local st = tostring(raw_type or "")
+    local val = tonumber(raw_val)
+    if st == "" or not val then return end
+    local key = string.lower(st)
+    if seen[key] then return end
+    seen[key] = true
+    local unit = (type(raw_unit) == "string" and raw_unit ~= "") and raw_unit or nil
+    local out_val = val
+    if not unit then
+        local lk = string.lower(st)
+        if string.find(lk, "pen", 1, true) or string.find(lk, "pwr", 1, true) or string.find(lk, "power", 1, true) then
+            out_val = math.floor(val * 100 + 0.5) / 100
+            unit = "flat"
+        elseif math.abs(val) > 0 and math.abs(val) <= 1 then
+            out_val = math.floor(val * 1000 + 0.5) / 10
+            unit = "%"
+        else
+            out_val = math.floor(val * 1000 + 0.5) / 1000
+            unit = "%"
+        end
+    else
+        out_val = math.floor(val * 1000 + 0.5) / 1000
+    end
+    local entry = { type = st, value = out_val, unit = unit }
+    if type(raw_label) == "string" and raw_label ~= "" then entry.label = raw_label end
+    table.insert(stats, entry)
+end
+
+local function relic_collect_stats(tbl, stats, seen, depth)
+    if type(tbl) ~= "table" or (depth or 0) > 3 or #stats >= 12 then return end
+    -- รูปแบบ list ของตารางสเตตัส เช่น { { _t = "damage", _d = 0.185 }, ... }
+    if #tbl > 0 then
+        for _, item in ipairs(tbl) do
+            if type(item) == "table" then
+                local t = item._t or item.type or item.stat or item.name or item.id or item.key
+                local v = item._d or item.value or item.amount or item.val or item.bonus
+                if t and tonumber(v) then
+                    relic_push_stat(stats, seen, t, v, item.label, item.unit)
+                end
+            end
+        end
+    end
+    for k, v in pairs(tbl) do
+        local ks = tostring(k)
+        local lk = string.lower(ks)
+        if not RELIC_META_SKIP[lk] and type(k) == "string" then
+            if type(v) == "number" then
+                relic_push_stat(stats, seen, ks, v)
+            elseif type(v) == "table" then
+                if lk == "_d" or lk == "stats" or lk == "buffs" or lk == "modifiers" or lk == "bonuses"
+                    or lk == "substats" or lk == "sub_stats" or lk == "main_stat" or lk == "rolled_stats"
+                    or lk == "attributes" or lk == "stat_bonuses" then
+                    relic_collect_stats(v, stats, seen, (depth or 0) + 1)
+                elseif tonumber(v.value or v.amount or v._d) then
+                    relic_push_stat(stats, seen, v.type or v.stat or ks, v.value or v.amount or v._d, v.label, v.unit)
+                end
+            end
+        end
+    end
+end
+
+local function is_relic_item(info, u_item)
+    if type(u_item) ~= "table" then return false end
+    local ud = type(u_item._unique_item_data) == "table" and u_item._unique_item_data or nil
+    if ud then
+        if ud._unique_relic_data or ud._unique_artifact_data then return true end
+        for k in pairs(ud) do
+            local lk = string.lower(tostring(k))
+            if string.find(lk, "relic", 1, true) or string.find(lk, "artifact", 1, true) then return true end
+        end
+    end
+    if type(info) == "table" and type(info.item_group) == "string" then
+        local lg = string.lower(info.item_group)
+        if string.find(lg, "relic", 1, true) or string.find(lg, "artifact", 1, true) then return true end
+    end
+    return false
+end
+
+local function build_relic_entry(u_item, raw_inline)
+    local src_item = type(u_item) == "table" and u_item or (type(raw_inline) == "table" and raw_inline or nil)
+    if not src_item then return nil, nil end
+    local ud = type(src_item._unique_item_data) == "table" and src_item._unique_item_data or nil
+    local rd = nil
+    if ud then
+        rd = (type(ud._unique_relic_data) == "table" and ud._unique_relic_data)
+            or (type(ud._unique_artifact_data) == "table" and ud._unique_artifact_data)
+            or nil
+        if not rd then
+            for k, v in pairs(ud) do
+                if type(v) == "table" then
+                    local lk = string.lower(tostring(k))
+                    if string.find(lk, "relic", 1, true) or string.find(lk, "artifact", 1, true) then
+                        rd = v
+                        break
+                    end
+                end
+            end
+        end
+    end
+    local data = rd or ud or src_item
+    local item_id = src_item.item_id or (type(data) == "table" and (data.item_id or data.relic_id)) or src_item.id
+    local info = item_id and Items[item_id] or nil
+    local cfg = (type(RelicsData) == "table" and item_id) and RelicsData[item_id] or nil
+    local name = (type(info) == "table" and info.name)
+        or (type(cfg) == "table" and (cfg.name or cfg.display_name))
+        or (type(src_item.name) == "string" and src_item.name)
+        or (item_id and tostring(item_id))
+        or nil
+    if not name or name == "" then return nil, nil end
+
+    local rarity = (type(info) == "table" and info.rarity and tostring(info.rarity))
+        or (type(cfg) == "table" and cfg.rarity and tostring(cfg.rarity))
+        or (type(data) == "table" and data.rarity and tostring(data.rarity))
+        or nil
+    local level = tonumber(data.level) or tonumber(data.lv) or tonumber(data.l) or tonumber(src_item.level)
+    if not level and tonumber(data.xp or data.x) and UnitServiceCore and UnitServiceCore.calculate_level and item_id then
+        local ok, lv = pcall(UnitServiceCore.calculate_level, item_id, tonumber(data.xp or data.x))
+        if ok and tonumber(lv) then level = math.max(1, math.floor(tonumber(lv))) end
+    end
+    local passive = clean_richtext(
+        (type(data) == "table" and (data.passive or data.passive_desc))
+            or (type(cfg) == "table" and (cfg.passive or cfg.passive_desc or cfg.effect or cfg.description or cfg.desc))
+            or nil
+    )
+    local desc = clean_richtext(type(info) == "table" and (info.description or info.desc) or nil)
+    if passive and desc and passive == desc then desc = nil end
+
+    local stats, seen = {}, {}
+    relic_collect_stats(data, stats, seen, 0)
+    if ud and ud ~= data then relic_collect_stats(ud, stats, seen, 0) end
+    if type(cfg) == "table" then relic_collect_stats(cfg, stats, seen, 1) end
+
+    local image = extract_asset_id(info, "ItemIcons", item_id)
+        or extract_asset_id(cfg, "RelicIcons", item_id)
+        or extract_asset_id(cfg, "ItemIcons", item_id)
+
+    local eq_unit = nil
+    for _, candidate in ipairs({
+        data._e, data.equipped_unit, data.equipped_to, data.unit_uuid, data.unit, data.owner_uuid, data.assigned_unit,
+        ud and ud._e, ud and ud.equipped_unit, ud and ud.unit_uuid,
+        src_item.equipped_unit, src_item.unit_uuid,
+    }) do
+        if type(candidate) == "string" and candidate ~= "" then
+            eq_unit = candidate
+            break
+        end
+    end
+
+    local entry = {
+        id = (src_item.uuid and tostring(src_item.uuid)) or (item_id and tostring(item_id)) or nil,
+        name = tostring(name),
+        rarity = rarity,
+        level = level and math.floor(level) or nil,
+        image = image,
+        stats = (#stats > 0) and stats or nil,
+        passive = passive,
+        desc = desc,
+    }
+    return entry, eq_unit
+end
+
+local function build_relic_index()
+    local idx = { by_uuid = {}, by_unit = {} }
+    pcall(function()
+        local inv_data = GUIService.session.inventory.inventory_profile_data
+        for k, u_item in pairs(inv_data.unique_items or {}) do
+            if type(u_item) == "table" then
+                local info = Items[u_item.item_id]
+                if is_relic_item(info, u_item) then
+                    local entry, eq_unit = build_relic_entry(u_item)
+                    if entry then
+                        local uid = u_item.uuid and tostring(u_item.uuid) or tostring(k)
+                        idx.by_uuid[uid] = entry
+                        if eq_unit then idx.by_unit[eq_unit] = entry end
+                    end
+                end
+            end
+        end
+    end)
+    return idx
+end
+
+local function resolve_unit_relic(u, relic_index)
+    if type(u) ~= "table" then return nil end
+    local idx = relic_index or { by_uuid = {}, by_unit = {} }
+    local fm = type(u.further_modifiers) == "table" and u.further_modifiers or nil
+    local candidates = {
+        u.relic, u.equipped_relic, u.relic_uuid, u.relic_id, u.artifact, u.equipped_artifact,
+        fm and fm.relic, fm and fm.equipped_relic, fm and fm.relic_uuid, fm and fm.artifact,
+    }
+    for _, c in ipairs(candidates) do
+        if type(c) == "string" and c ~= "" then
+            if idx.by_uuid[c] then return idx.by_uuid[c] end
+            local info = Items[c] or (type(RelicsData) == "table" and RelicsData[c])
+            if type(info) == "table" then
+                local entry = build_relic_entry({ item_id = c })
+                if entry then return entry end
+            end
+        elseif type(c) == "table" then
+            local ref = c.uuid or c.relic_uuid or c.id
+            if type(ref) == "string" and idx.by_uuid[ref] then return idx.by_uuid[ref] end
+            local entry = build_relic_entry(c, c)
+            if entry then return entry end
+        end
+    end
+    local unit_uuid = u.uuid and tostring(u.uuid) or nil
+    if unit_uuid and idx.by_unit[unit_uuid] then return idx.by_unit[unit_uuid] end
+    return nil
+end
+
+-- v3.26: ข้อมูลดิบของ Relic บนยูนิตและในกระเป๋า ไว้ให้แอดมินตรวจโครงสร้างจริงในเกม
+-- ส่งไม่เกิน 3 นาทีครั้ง • เฉพาะแอดมิน ไม่ส่งออกหน้าลูกค้า/สาธารณะ
+local last_relic_probe = 0
+local function build_relic_probe()
+    if (os.time() - last_relic_probe) < 180 then return nil end
+    last_relic_probe = os.time()
+    local function dump(v, depth)
+        local t = typeof(v)
+        if t == "string" then return #v > 140 and string.sub(v, 1, 140) or v end
+        if t == "number" or t == "boolean" then return v end
+        if t == "Instance" then return "<" .. v.ClassName .. ":" .. v.Name .. ">" end
+        if t == "function" then return "<fn>" end
+        if t ~= "table" then return "<" .. t .. ">" end
+        if depth <= 0 then return "<table>" end
+        local o, n = {}, 0
+        for k, x in pairs(v) do n = n + 1 if n > 50 then o["..."] = "more" break end o[tostring(k)] = dump(x, depth - 1) end
+        return o
+    end
+    local p = { relics = {}, unit_relic_fields = {}, modules = {}, gui_texts = {} }
+    pcall(function()
+        local inv_data = GUIService.session.inventory.inventory_profile_data
+        for _, u_item in pairs(inv_data.unique_items or {}) do
+            if type(u_item) == "table" then
+                local info = Items[u_item.item_id]
+                if is_relic_item(info, u_item) and #p.relics < 6 then
+                    table.insert(p.relics, { item_id = tostring(u_item.item_id), raw = dump(u_item, 5), info = dump(info, 3) })
+                end
+            end
+        end
+    end)
+    pcall(function()
+        local col_data, units_tbl = get_collection()
+        for slot_num = 1, TEAM_SLOTS do
+            local slot = tostring(slot_num)
+            local u = nil
+            if UnitCollectionServiceClient and UnitCollectionServiceClient.get_unit_in_equipped_slot then
+                local ok, _, unit = pcall(UnitCollectionServiceClient.get_unit_in_equipped_slot, slot)
+                if ok then u = unit end
+            end
+            if not u and col_data and type(col_data.equipped_units) == "table" and type(units_tbl) == "table" then
+                local uuid = col_data.equipped_units[slot] or col_data.equipped_units[slot_num]
+                u = uuid and units_tbl[uuid]
+            end
+            if type(u) == "table" then
+                local found = {}
+                for k, v in pairs(u) do
+                    local lk = string.lower(tostring(k))
+                    if string.find(lk, "relic", 1, true) or string.find(lk, "artifact", 1, true) or lk == "further_modifiers" then
+                        found[tostring(k)] = dump(v, 4)
+                    end
+                end
+                if next(found) ~= nil then
+                    table.insert(p.unit_relic_fields, { slot = slot_num, uuid = tostring(u.uuid or ""), unit_id = tostring(u.unit_id or ""), fields = found })
+                end
+            end
+        end
+    end)
+    pcall(function()
+        local mods = {}
+        local req_count = 0
+        for _, d in ipairs(game:GetService("ReplicatedStorage"):GetDescendants()) do
+            if #mods >= 60 then break end
+            if d:IsA("ModuleScript") then
+                local n = string.lower(d.Name)
+                if string.find(n, "relic", 1, true) or string.find(n, "artifact", 1, true) then
+                    table.insert(mods, d:GetFullName())
+                    if req_count < 3 and string.find(d:GetFullName(), "Data", 1, true) then
+                        req_count = req_count + 1
+                        local ok, t = pcall(require, d)
+                        p["mod_" .. d.Name] = ok and dump(t, 4) or ("<require failed: " .. tostring(t) .. ">")
+                    end
+                end
+            end
+        end
+        p.modules = mods
+    end)
+    pcall(function()
+        local texts = {}
+        for _, g in ipairs(LocalPlayer.PlayerGui:GetChildren()) do
+            if g:IsA("ScreenGui") then
+                for _, d in ipairs(g:GetDescendants()) do
+                    if #texts >= 60 then break end
+                    if d:IsA("TextLabel") and d.Text and d.Text ~= "" then
+                        local fn = string.lower(d:GetFullName())
+                        if string.find(fn, "relic", 1, true) or string.find(fn, "artifact", 1, true) then
+                            table.insert(texts, d:GetFullName() .. " = " .. d.Text)
+                        end
+                    end
+                end
+            end
+        end
+        p.gui_texts = texts
+    end)
+    if #p.relics == 0 and #p.unit_relic_fields == 0 and #p.modules == 0 and #p.gui_texts == 0 then return nil end
+    local ok, json = pcall(function() return HttpService:JSONEncode(p) end)
+    return ok and json or nil
+end
+
+-- v3.19+: stats ที่สุ่มได้ (ตัวคูณ เช่น 1.1986 = +19.86%) / Worthiness (stat_luck, เต็ม 400) / kill / takedowns / Limit Break / Relic (v3.26+)
+local function unit_extra(u, relic_index)
+    local out = {}
+    if type(u.trait_stats) == "table" then
+        local function r4(x) x = tonumber(x) return x and math.floor(x * 10000 + 0.5) / 10000 or nil end
+        out.stats = { potency = r4(u.trait_stats.potency_stat), speed = r4(u.trait_stats.speed_stat), range = r4(u.trait_stats.range_stat) }
+    end
+    out.worth = tonumber(u.stat_luck)
+    out.kills = tonumber(u.total_kills)
+    out.takedowns = tonumber(u.total_takedowns)
+    pcall(function() out.limitBreak = tonumber(u.further_modifiers.limit_break.current_limit_break) end)
+    pcall(function() out.relic = resolve_unit_relic(u, relic_index) end)
+    return out
+end
+
 local function build_inventory()
     local inv_data = GUIService.session.inventory.inventory_profile_data
     local inv = { units = {}, items = {}, skins = {}, portals = {} }
@@ -1035,9 +1452,12 @@ local function build_inventory()
                 local pd = ud._unique_portal_data
                 local rs = pd and tonumber(pd._portal_reward_scale)
                 if rs then entry.reward = math.floor(rs * 10 + 0.5) / 10 end
-                local lanes, mods = portal_details(ud, info)
+                local lanes, mods, diff, drops, diff_scale = portal_details(ud, info)
                 entry.lanes = lanes
                 entry.mods = mods
+                if diff then entry.difficulty = diff end
+                if diff_scale then entry.difficultyScale = diff_scale end
+                if drops then entry.drops = drops end
             elseif cat == "Charm" then
                 local cd = type(ud._unique_charm_data) == "table" and ud._unique_charm_data or nil
                 entry.tier = info and tonumber(info.tier) or nil
@@ -1065,6 +1485,14 @@ local function build_inventory()
                     local def_id = (type(info) == "table" and type(info.usage) == "table" and info.usage._defense_unit) or u_item.item_id
                     if def_id then entry.image = extract_asset_id(Units[def_id], "UnitIcons", def_id) end
                 end
+            elseif cat == "Relic" or cat == "Artifact" then
+                local r_entry, eq_unit = build_relic_entry(u_item)
+                if r_entry then
+                    if eq_unit then entry.equipped = true end
+                    if r_entry.level ~= nil then entry.level = r_entry.level end
+                    if r_entry.passive or r_entry.desc then entry.desc = r_entry.passive or r_entry.desc end
+                    if not entry.image and r_entry.image then entry.image = r_entry.image end
+                end
             end
         end)
         table.insert(inv[cat], entry)
@@ -1072,13 +1500,14 @@ local function build_inventory()
 
     pcall(function()
         local _, units_tbl = get_collection()
+        local relic_idx = build_relic_index()
         if type(units_tbl) == "table" then
             for k, u in pairs(units_tbl) do
                 if type(u) == "table" then
                     local u_info = Units[u.unit_id]
-                    local ex = unit_extra(u)
+                    local ex = unit_extra(u, relic_idx)
                     table.insert(inv.units, {
-                        stats = ex.stats, worth = ex.worth, kills = ex.kills, takedowns = ex.takedowns, limitBreak = ex.limitBreak, -- v3.20
+                        stats = ex.stats, worth = ex.worth, kills = ex.kills, takedowns = ex.takedowns, limitBreak = ex.limitBreak, relic = ex.relic, -- v3.20 / v3.26
                         id = tostring(u.uuid or k),
                         name = (u_info and u_info.name) or tostring(u.unit_id or "Unknown"),
                         rarity = u_info and u_info.rarity and tostring(u_info.rarity) or nil,
@@ -1101,6 +1530,7 @@ local function build_team()
     local team = {}
     pcall(function()
         local col_data, units_tbl = get_collection()
+        local relic_idx = build_relic_index()
         -- ช่องทีมในเกมเป็น "ข้อความ" "1".."6" (GameplaySettings.UNIT_SLOTS) ไม่ใช่ตัวเลข
         for slot_num = 1, TEAM_SLOTS do
             local slot = tostring(slot_num)
@@ -1115,13 +1545,14 @@ local function build_team()
             end
             if type(u) == "table" then
                 local u_info = Units[u.unit_id]
-                local ex = unit_extra(u)
+                local ex = unit_extra(u, relic_idx)
                 table.insert(team, {
                     stats = ex.stats,
                     worth = ex.worth,
                     kills = ex.kills,
                     takedowns = ex.takedowns,
                     limitBreak = ex.limitBreak,
+                    relic = ex.relic, -- v3.26
                     slot = slot_num, -- ช่องที่ใส่ในเกม (1-6)
                     unitId = u.unit_id and tostring(u.unit_id) or nil,
                     name = (u_info and u_info.name) or tostring(u.unit_id),
@@ -1815,6 +2246,8 @@ local function send_website(match)
         if okpp and pprobe then p.portalProbe = pprobe end
         local okdp, dprobe = pcall(build_defense_probe)
         if okdp and dprobe then p.defenseProbe = dprobe end
+        local okrp, rprobe = pcall(build_relic_probe)
+        if okrp and rprobe then p.relicProbe = rprobe end
         local okp, probe = pcall(build_dungeon_probe)
         if okp and probe then p.dungeonProbe = probe end
         if match then p.match = match end
