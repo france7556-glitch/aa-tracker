@@ -11,7 +11,7 @@ local SYNC_INTERVAL = 5                                     -- ส่งข้�
 local SHOW_ALL_INVENTORY = true        -- (Discord) true = แสดงไอเทมทั้งหมดในกระเป๋า
 local TEST_ON_EXECUTE = false          -- (Discord) true = ส่งข้อความทดสอบทันทีที่รัน
 local AUTO_RERUN = true               -- true = หลังวาร์ปเข้าด่าน/กลับ Lobby ให้สคริปต์รันตัวเองใหม่อัตโนมัติ (v2.0)
-local SCRIPT_VERSION = "aa-webhook-3.24"
+local SCRIPT_VERSION = "aa-webhook-3.25"
 print("[AA Tracker] เริ่มทำงาน " .. SCRIPT_VERSION .. " — ถ้าเห็นข้อความนี้แปลว่าสคริปต์รันได้")
 
 -- ค่าที่ส่งต่อมาจากรอบก่อนวาร์ป (ตอนสคริปต์รันตัวเองใหม่หลังวาร์ป) จะทับค่าด้านบน
@@ -1347,8 +1347,9 @@ local function build_status()
             st.portalLanes = tonumber(level_data._portal_lanes)
         end
     end)
-    -- v3.23: บัฟ/ดีบัฟของด่าน (Misty Village / Raid / Challenge / Portal):
-    -- รวมทั้ง Loader.LevelData._levelmodifiers, _weak_against (จุดอ่อนธาตุ = บัฟ), _strong_against (ต้านทานธาตุ = ดีบัฟ) และ workspace._DATA.GameModifiers
+    -- v3.25: บัฟ/ดีบัฟของด่าน (Misty Village / Raid / Challenge / Portal):
+    -- แก้สูตรตัวคูณ _weak_against (ไม่บวก 1 ทับค่าตัวคูณ >= 1), อ่าน _portal_modifiers/_challenge เพิ่ม,
+    -- และกรอง GameModifiers ที่เป็นคีย์ระบบ หรือซ้ำกับสภาพอากาศ (เช่น downpour = -30% ระยะ) และโหมด Dungeon ออก
     pcall(function()
         local mods, seen = {}, {}
         local function push(entry)
@@ -1358,15 +1359,20 @@ local function build_status()
         end
         local level_data = Loader.LevelData or {}
         local level_tbl = level_data.id and Levels[level_data.id]
-        -- 1) จุดอ่อนธาตุของศัตรู (บัฟผู้เล่น เช่น water_damage amplification=2 → ×3)
+        local in_dungeon = (level_data._dungeon ~= nil) or (level_data.dungeon_depth ~= nil) or (string.find(string.lower(tostring(map_name or "")), "dungeon", 1, true) ~= nil)
+        -- 1) จุดอ่อนธาตุของศัตรู (บัฟผู้เล่น: ค่า < 1 เช่น 0.5 คือ +50% = ×1.5 • ค่า >= 1 เช่น 2 คือ ×2 ตรงๆ)
         local weaks = level_data._weak_against or (level_tbl and level_tbl._weak_against)
         if type(weaks) == "table" then
             for _, w in pairs(weaks) do
                 if type(w) == "table" then
                     local dt = w.damage_type or w.type or w.element
                     if type(dt) == "string" and dt ~= "" then
-                        local amp = tonumber(w.amplification or w.amp or w.multiplier)
-                        local mult = amp and (math.floor((1 + amp) * 100 + 0.5) / 100) or 2
+                        local raw_amp = tonumber(w.multiplier or w.amplification or w.amp)
+                        local mult = 2
+                        if raw_amp and raw_amp > 0 then
+                            local effective = (raw_amp < 1) and (1 + raw_amp) or raw_amp
+                            mult = math.floor(effective * 100 + 0.5) / 100
+                        end
                         push({ id = "weak_" .. dt, value = mult, kind = "buff" })
                     end
                 end
@@ -1385,32 +1391,66 @@ local function build_status()
                 end
             end
         end
-        -- 3) มอดิฟายเออร์ประจำด่าน (เช่น fast_enemies_2, short_range)
-        local lmods = level_data._levelmodifiers or (level_tbl and level_tbl._levelmodifiers)
-        if type(lmods) == "table" then
-            for _, m in pairs(lmods) do
-                local id = type(m) == "table" and (m.id or m.modifier or m.name) or (type(m) == "string" and m or nil)
-                if type(id) == "string" and id ~= "" then
-                    local nm, ds, kd = portal_lookup(id)
-                    push({
-                        id = id,
-                        value = true,
-                        name = nm,
-                        desc = clean_richtext(ds),
-                        kind = kd or "debuff",
-                    })
-                end
+        -- 3) มอดิฟายเออร์ประจำด่าน (รองรับ _levelmodifiers, _portal_modifiers, _challenge, _modifiers)
+        local function add_stage_mod(m)
+            local id = type(m) == "table" and (m.id or m.modifier or m.challenge or m.name) or (type(m) == "string" and m or nil)
+            if type(id) == "string" and id ~= "" then
+                local nm, ds, kd = portal_lookup(id)
+                push({
+                    id = id,
+                    value = true,
+                    name = nm,
+                    desc = clean_richtext(ds),
+                    kind = kd or "debuff",
+                })
             end
         end
-        -- 4) ตัวคูณสดในด่าน (workspace._DATA.GameModifiers)
+        local mod_sources = {
+            level_data._levelmodifiers,
+            level_tbl and level_tbl._levelmodifiers,
+            level_data._portal_modifiers,
+            level_data._modifiers,
+            level_data._challenge,
+            level_data._challenges,
+        }
+        for _, src in ipairs(mod_sources) do
+            if type(src) == "string" then
+                add_stage_mod(src)
+            elseif type(src) == "table" then
+                for _, m in pairs(src) do add_stage_mod(m) end
+            end
+        end
+        -- 4) ตัวคูณสดในด่าน (workspace._DATA.GameModifiers) — ข้ามในดันเจี้ยน (DungeonBox แสดงครบแล้ว) และข้ามตัวซ้ำกับสภาพอากาศ/คีย์ระบบ
+        local IGNORED_GM = {
+            wave = true, max_wave = true, difficulty = true, infinite = true, mode = true,
+            map = true, stage = true, time = true, seed = true, depth = true, tier = true,
+            lanes = true, version = true, enabled = true, active = true, party_bonus = true,
+            reward_boost = true, weather = true, summer_event = true, portal_depth = true, portal_lanes = true,
+        }
+        local weather_id = st.weather and string.lower(tostring(st.weather.id or "")) or ""
         local data = workspace:FindFirstChild("_DATA")
-        local gm = data and data:FindFirstChild("GameModifiers")
+        local gm = (not in_dungeon) and data and data:FindFirstChild("GameModifiers")
         if gm then
+            local function is_weather_dup(k_low, num_v)
+                if type(num_v) ~= "number" then return false end
+                if weather_id == "downpour" and (k_low == "player_range_scale" or k_low == "range_scale") and math.abs(num_v - 0.7) <= 0.03 then return true end
+                if weather_id == "rain" and (k_low == "enemy_speed_scale" or k_low == "speed_scale") and math.abs(num_v - 1.2) <= 0.03 then return true end
+                if weather_id == "fire" and (k_low == "enemy_speed_scale" or k_low == "speed_scale") and math.abs(num_v - 1.5) <= 0.03 then return true end
+                return false
+            end
             local function add_gm(name, v)
+                local k = tostring(name)
+                local kl = string.lower(k)
+                if IGNORED_GM[kl] then return end
                 local t = typeof(v)
-                if t == "number" then push({ id = tostring(name), value = math.floor(v * 1000 + 0.5) / 1000 })
-                elseif t == "boolean" then push({ id = tostring(name), value = v })
-                elseif t == "string" and v ~= "" then push({ id = tostring(name), value = string.sub(v, 1, 40) }) end
+                if t == "number" then
+                    if v == 0 or v == 1 or is_weather_dup(kl, v) then return end
+                    push({ id = k, value = math.floor(v * 1000 + 0.5) / 1000 })
+                elseif t == "boolean" then
+                    if v then push({ id = k, value = true }) end
+                elseif t == "string" and v ~= "" then
+                    push({ id = k, value = string.sub(v, 1, 40) })
+                end
             end
             for _, c in ipairs(gm:GetChildren()) do
                 local ok, v = pcall(function() return c.Value end)
