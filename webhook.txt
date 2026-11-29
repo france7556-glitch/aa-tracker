@@ -11,7 +11,7 @@ local SYNC_INTERVAL = 5                                     -- ส่งข้�
 local SHOW_ALL_INVENTORY = true        -- (Discord) true = แสดงไอเทมทั้งหมดในกระเป๋า
 local TEST_ON_EXECUTE = false          -- (Discord) true = ส่งข้อความทดสอบทันทีที่รัน
 local AUTO_RERUN = true               -- true = หลังวาร์ปเข้าด่าน/กลับ Lobby ให้สคริปต์รันตัวเองใหม่อัตโนมัติ (v2.0)
-local SCRIPT_VERSION = "aa-webhook-3.28"
+local SCRIPT_VERSION = "aa-webhook-3.29"
 print("[AA Tracker] เริ่มทำงาน " .. SCRIPT_VERSION .. " — ถ้าเห็นข้อความนี้แปลว่าสคริปต์รันได้")
 
 -- ค่าที่ส่งต่อมาจากรอบก่อนวาร์ป (ตอนสคริปต์รันตัวเองใหม่หลังวาร์ป) จะทับค่าด้านบน
@@ -217,6 +217,45 @@ local function get_collection()
     return col_data, units_tbl
 end
 
+-- v3.29: รอให้ข้อมูลโปรไฟล์ (_stats และ owned_units) โหลดครบก่อนจับ before_snapshot
+-- ป้องกันยอดเงินทั้งไอดีหรือยูนิตทั้งคลังถูกนับเป็นของดรอปจากแมตช์เดียว
+local HYDRATION_TIMEOUT = 8
+local function is_stats_hydrated()
+    local sf = LocalPlayer:FindFirstChild("_stats")
+    if sf and (sf:FindFirstChild("gem_amount") or sf:FindFirstChild("gold_amount") or #sf:GetChildren() > 0) then
+        return true
+    end
+    local ok, has_client = pcall(function()
+        return StatsServiceClient and type(StatsServiceClient.stats) == "table" and next(StatsServiceClient.stats) ~= nil
+    end)
+    return ok and has_client or false
+end
+
+local function is_units_hydrated()
+    local ok, ready = pcall(function()
+        local _, units_tbl = get_collection()
+        return type(units_tbl) == "table" and next(units_tbl) ~= nil
+    end)
+    return ok and ready or false
+end
+
+local function wait_for_profile_hydration(timeout_sec)
+    local limit = timeout_sec or HYDRATION_TIMEOUT
+    local deadline = os.clock() + limit
+    while is_current_instance() and os.clock() < deadline do
+        if is_stats_hydrated() and is_units_hydrated() then
+            return true
+        end
+        task.wait(0.25)
+    end
+    local stats_ok = is_stats_hydrated()
+    local units_ok = is_units_hydrated()
+    if not stats_ok or not units_ok then
+        warn("[AA Tracker] ข้อมูลโปรไฟล์ยังโหลดไม่ครบภายใน " .. tostring(limit) .. " วิ (stats=" .. tostring(stats_ok) .. ", units=" .. tostring(units_ok) .. ")")
+    end
+    return stats_ok and units_ok
+end
+
 -- เลเวลยูนิต: เกมเก็บเป็น xp แล้วคำนวณด้วย UnitServiceCore.calculate_level(unit_id, xp)
 local function unit_level(u)
     if type(u) ~= "table" then return nil end
@@ -267,7 +306,7 @@ end
 -- ถ่ายภาพรวมกระเป๋า + ยูนิต + ทรัพยากร/เหรียญอีเวนต์จริง
 local function take_snapshot()
     local inv_data = GUIService.session.inventory.inventory_profile_data
-    local snap = { normal = {}, unique = {}, units = {}, currencies = {} }
+    local snap = { normal = {}, unique = {}, units = {}, currencies = {}, units_hydrated = false, currencies_hydrated = false }
 
     for item_id, count in pairs(inv_data.normal_items or {}) do
         snap.normal[item_id] = count
@@ -289,6 +328,9 @@ local function take_snapshot()
                 if type(u) == "table" and (u.uuid or k) then
                     snap.units[u.uuid or tostring(k)] = u.unit_id or "Unknown"
                 end
+            end
+            if next(snap.units) ~= nil then
+                snap.units_hydrated = true
             end
         end
     end)
@@ -346,6 +388,9 @@ local function take_snapshot()
     end
     if real_gems ~= nil then snap.currencies["Gems"] = real_gems end
     if real_gold ~= nil then snap.currencies["Gold"] = real_gold end
+    if next(snap.currencies) ~= nil then
+        snap.currencies_hydrated = true
+    end
 
     return snap
 end
@@ -353,9 +398,11 @@ end
 -- คำนวณของที่ได้เพิ่มจริง: คืนค่าเป็นรายการ { name, amount, rarity } (ใช้ได้ทั้งเว็บและ Discord)
 local function calculate_drops(before_snap, after_snap)
     local drops = {}
+    if type(before_snap) ~= "table" or type(after_snap) ~= "table" then return drops end
 
-    for item_id, new_count in pairs(after_snap.normal) do
-        local gained = new_count - (before_snap.normal[item_id] or 0)
+    local before_normal = type(before_snap.normal) == "table" and before_snap.normal or {}
+    for item_id, new_count in pairs(after_snap.normal or {}) do
+        local gained = new_count - (before_normal[item_id] or 0)
         if gained > 0 then
             local info = Items[item_id]
             table.insert(drops, {
@@ -368,8 +415,9 @@ local function calculate_drops(before_snap, after_snap)
         end
     end
 
-    for uuid, u_data in pairs(after_snap.unique) do
-        if not before_snap.unique[uuid] then
+    local before_unique = type(before_snap.unique) == "table" and before_snap.unique or {}
+    for uuid, u_data in pairs(after_snap.unique or {}) do
+        if not before_unique[uuid] then
             local info = Items[u_data.item_id]
             -- v3.4: Tier ของประตู (portal_depth) ส่งไปด้วย ให้เว็บแยกนับ Tier 1-12
             local tier = nil
@@ -390,25 +438,38 @@ local function calculate_drops(before_snap, after_snap)
         end
     end
 
-    for uuid, unit_id in pairs(after_snap.units) do
-        if not before_snap.units[uuid] then
-            local u_info = Units[unit_id]
-            local u_name = (u_info and u_info.name) or tostring(unit_id)
-            local u_rar = u_info and u_info.rarity and tostring(u_info.rarity) or nil
-            table.insert(drops, {
-                name = u_name,
-                amount = 1,
-                rarity = u_rar,
-                group = "Units",
-                label = "[Unit] " .. u_name .. (u_rar and (" [" .. u_rar .. "]") or ""),
-            })
+    -- v3.29: ถ้ายูนิตใน before_snap ยังโหลดไม่เสร็จ (unhydrated) ห้ามนับคลังยูนิตทั้งไอดีเป็นของดรอป
+    local before_units = type(before_snap.units) == "table" and before_snap.units or nil
+    local before_units_ready = before_units ~= nil and (before_snap.units_hydrated == true or next(before_units) ~= nil)
+    if before_units_ready then
+        for uuid, unit_id in pairs(after_snap.units or {}) do
+            if not before_units[uuid] then
+                local u_info = Units[unit_id]
+                local u_name = (u_info and u_info.name) or tostring(unit_id)
+                local u_rar = u_info and u_info.rarity and tostring(u_info.rarity) or nil
+                table.insert(drops, {
+                    name = u_name,
+                    amount = 1,
+                    rarity = u_rar,
+                    group = "Units",
+                    label = "[Unit] " .. u_name .. (u_rar and (" [" .. u_rar .. "]") or ""),
+                })
+            end
         end
     end
 
-    for curr_name, new_val in pairs(after_snap.currencies) do
-        local diff = new_val - (before_snap.currencies[curr_name] or 0)
-        if diff > 0 then
-            table.insert(drops, { name = curr_name, amount = math.floor(diff), label = curr_name, is_currency = true, group = "Currency" })
+    -- v3.29: ถ้า before_snap ไม่มีค่าเงินนั้น (nil / unhydrated) ห้ามเอายอดทั้งไอดีมาคิดเป็นของดรอป
+    local before_curr = type(before_snap.currencies) == "table" and before_snap.currencies or nil
+    local before_curr_ready = before_curr ~= nil and (before_snap.currencies_hydrated ~= false) and (before_snap.currencies_hydrated == true or next(before_curr) ~= nil)
+    if before_curr_ready then
+        for curr_name, new_val in pairs(after_snap.currencies or {}) do
+            local prev_val = before_curr[curr_name]
+            if prev_val ~= nil then
+                local diff = new_val - prev_val
+                if diff > 0 then
+                    table.insert(drops, { name = curr_name, amount = math.floor(diff), label = curr_name, is_currency = true, group = "Currency" })
+                end
+            end
         end
     end
 
@@ -662,8 +723,11 @@ local function portal_details(ud, info)
     return lanes, mods, difficulty, (#drops > 0 and drops or nil), difficulty_scale
 end
 
+-- v3.29: กระจายจังหวะ probe เริ่มต้นทั้ง 6 ตัว (0, 20, 40, 60, 80, 100 วิ) ไม่ให้แพ็กเก็ตแรกเกิน 2 MB (HTTP 413)
+local PROBE_BOOT_AT = os.time()
+
 -- v3.15: ข้อมูลดิบของด่าน (LevelData + GameModifiers + ป้ายบนจอ "Level Modifiers") ไว้หาชื่อบัฟ/ดีบัฟ
-local last_level_probe = 0
+local last_level_probe = PROBE_BOOT_AT - 180 + 0
 local function build_level_probe()
     if Loader.IsLobby or (os.time() - last_level_probe) < 180 then return nil end
     last_level_probe = os.time()
@@ -712,7 +776,7 @@ local function build_level_probe()
 end
 
 -- v3.13: ส่งโครงข้อมูลดิบของประตูไว้ให้แอดมินตรวจ (ไม่เกิน 2 นาทีครั้ง, สูงสุด 3 บาน)
-local last_portal_probe = 0
+local last_portal_probe = PROBE_BOOT_AT - 120 + 20
 local function build_portal_probe()
     if (os.time() - last_portal_probe) < 120 then return nil end
     last_portal_probe = os.time()
@@ -912,7 +976,7 @@ end
 
 -- v3.21: ข้อมูลดิบของป้องกันในกระเป๋า (Defense Analysis / Durability / Grade) ไว้ให้แอดมินตรวจโครงสร้างจริงในเกม
 -- ส่งไม่เกิน 3 นาทีครั้ง • เฉพาะแอดมิน ไม่ส่งออกหน้าลูกค้า/สาธารณะ
-local last_defense_probe = 0
+local last_defense_probe = PROBE_BOOT_AT - 180 + 40
 local function build_defense_probe()
     if (os.time() - last_defense_probe) < 180 then return nil end
     last_defense_probe = os.time()
@@ -1302,7 +1366,7 @@ end
 
 -- v3.26: ข้อมูลดิบของ Relic บนยูนิตและในกระเป๋า ไว้ให้แอดมินตรวจโครงสร้างจริงในเกม
 -- ส่งไม่เกิน 3 นาทีครั้ง • เฉพาะแอดมิน ไม่ส่งออกหน้าลูกค้า/สาธารณะ
-local last_relic_probe = 0
+local last_relic_probe = PROBE_BOOT_AT - 180 + 60
 local function build_relic_probe()
     if (os.time() - last_relic_probe) < 180 then return nil end
     last_relic_probe = os.time()
@@ -1570,7 +1634,7 @@ end
 
 -- v3.17: ข้อมูลดิบของยูนิตในทีม (stats ที่สุ่มได้ / Worthiness / kill / เลเวล / Limit Break) ไว้ให้แอดมินดูว่าเกมเก็บไว้ตรงไหน
 -- ส่งไม่เกิน 3 นาทีครั้ง • เฉพาะยูนิตที่ใส่ในทีม • ไม่มีข้อมูลบัญชี/รหัสผ่านใดๆ
-local last_unit_probe = 0
+local last_unit_probe = PROBE_BOOT_AT - 180 + 80
 local function build_unit_probe()
     if (os.time() - last_unit_probe) < 180 then return nil end
     last_unit_probe = os.time()
@@ -1945,7 +2009,7 @@ end
 -- ทำงานเฉพาะตอนอยู่ในด่าน Dungeon • ส่งไม่เกินนาทีละครั้ง • ไม่ยุ่งกับการเล่น
 -- ==========================================
 local PROBE_EVERY = 60
-local last_probe = 0
+local last_probe = PROBE_BOOT_AT - PROBE_EVERY + 100
 local function dump(v, depth, seen, budget)
     budget.n = budget.n - 1
     if budget.n < 0 then return "…" end
@@ -2340,14 +2404,52 @@ end
 
 -- ส่งแมตช์ที่ค้างทีละรายการ หยุดทันทีที่ส่งไม่ติด (ไว้ลองรอบหน้า)
 -- v3.3: แมตช์ที่ยังรอนับของดรอป (needs_drops) จะยังไม่ส่ง — รอให้นับเสร็จก่อน
+-- v3.29: ใส่ re-entrancy lock (flushing) กัน coroutine ส่งซ้อนจนลบรายการถัดไปทิ้ง และไม่บล็อกหัวแถวเมื่อ pending[1].needs_drops
+local flushing = false
+local flush_again = false
 local function flush_pending()
-    while #pending > 0 and is_current_instance() do
-        if pending[1].needs_drops then return end
-        local result = send_website(match_payload(pending[1]))
-        if result == "retry" then return end
-        if result == "drop" then warn("[Website] เว็บไม่รับผลแมตช์ " .. tostring(pending[1].id) .. " ข้ามรายการนี้") end
-        table.remove(pending, 1)
-        save_pending()
+    if flushing then
+        flush_again = true
+        return
+    end
+    flushing = true
+    local ok, err = pcall(function()
+        repeat
+            flush_again = false
+            local i = 1
+            while i <= #pending and is_current_instance() do
+                local item = pending[i]
+                if not item then break end
+                if item.needs_drops then
+                    i = i + 1
+                else
+                    local result = send_website(match_payload(item))
+                    if result == "retry" then return end
+                    if result == "drop" then
+                        warn("[Website] เว็บไม่รับผลแมตช์ " .. tostring(item.id) .. " ข้ามรายการนี้")
+                    end
+                    -- หาตำแหน่งปัจจุบันของรายการเดิม (กัน index เลื่อนระหว่างรอ HTTP)
+                    local removed = false
+                    for idx = 1, #pending do
+                        if pending[idx] == item then
+                            if not pending[idx].needs_drops then
+                                table.remove(pending, idx)
+                                save_pending()
+                                removed = true
+                            end
+                            break
+                        end
+                    end
+                    if not removed then
+                        i = i + 1
+                    end
+                end
+            end
+        until not flush_again or not is_current_instance()
+    end)
+    flushing = false
+    if not ok then
+        warn("[Website] flush_pending ผิดพลาด:", err)
     end
 end
 
@@ -2369,14 +2471,23 @@ end
 local function send_match(match)
     stash_match(match)
     flush_pending()
-    if #pending > 0 and not pending[1].needs_drops then
-        warn("[Website] ส่งผลแมตช์ยังไม่ติด เก็บไว้ส่งใหม่อัตโนมัติ (ค้างอยู่ " .. #pending .. " แมตช์)")
+    local ready_left = 0
+    for _, m in ipairs(pending) do
+        if not m.needs_drops then ready_left = ready_left + 1 end
+    end
+    if ready_left > 0 then
+        warn("[Website] ส่งผลแมตช์ยังไม่ติด เก็บไว้ส่งใหม่อัตโนมัติ (ค้างอยู่ " .. ready_left .. " แมตช์)")
     end
 end
 
 -- v3.3: กระเป๋า "ก่อนเริ่มด่าน" แบบย่อ (เก็บลงไฟล์ได้) ไว้นับของดรอปทีหลัง
 local function compact_snapshot(snap)
-    local c = { normal = {}, unique = {}, units = {}, currencies = {} }
+    local c = {
+        normal = {}, unique = {}, units = {}, currencies = {},
+        units_hydrated = (type(snap) == "table" and snap.units_hydrated == true) or false,
+        currencies_hydrated = (type(snap) == "table" and snap.currencies_hydrated == true) or false,
+    }
+    if type(snap) ~= "table" then return c end
     for k, v in pairs(snap.normal or {}) do c.normal[tostring(k)] = v end
     for k in pairs(snap.unique or {}) do c.unique[tostring(k)] = true end
     for k in pairs(snap.units or {}) do c.units[tostring(k)] = true end
@@ -2421,20 +2532,32 @@ end
 local function queue_late_drops(m)
     local ok, after = pcall(function() return compact_snapshot(take_snapshot()) end)
     if not ok then return end
-    table.insert(pending, {
+    local entry = {
         id = m.id, map = m.map, act = m.act, mode = m.mode, result = m.result, wave = m.wave,
         image = m.image, durationSec = m.durationSec, endedAt = m.endedAt,
         dungeon = m.dungeon, -- v3.24
         rewards = m.rewards or {}, needs_drops = true, late = true, before = after,
-    })
-    while #pending > PENDING_MAX do table.remove(pending, 1) end
+    }
+    -- v3.29: ถ้ามี m.id อยู่ใน pending แล้ว ให้อัปเดตแทนการเพิ่มซ้ำ
+    local updated = false
+    for i, existing in ipairs(pending) do
+        if existing.id == m.id then
+            pending[i] = entry
+            updated = true
+            break
+        end
+    end
+    if not updated then
+        table.insert(pending, entry)
+        while #pending > PENDING_MAX do table.remove(pending, 1) end
+    end
     save_pending()
 end
 
-local function finish_pending_drops(snap)
+local function finish_pending_drops(snap, skip_id)
     local changed = false
     for _, m in ipairs(pending) do
-        if m.needs_drops then
+        if m.needs_drops and (not skip_id or m.id ~= skip_id) then
             local now_snap = snap
             local ok, drops = pcall(function()
                 local max_age = m.late and LATE_MAX_AGE or FINISH_MAX_AGE
@@ -2460,15 +2583,25 @@ local function finish_pending_drops(snap)
     return changed
 end
 
+local on_startup_drops_finished = nil
 load_pending()
--- v3.3: แมตช์ที่ค้างนับของดรอปจากรอบก่อน (โดนวาร์ปกลางคัน) — รอของเข้ากระเป๋า 4 วิ แล้วนับต่อ + ส่ง
+-- v3.3 / v3.29: แมตช์ที่ค้างนับของดรอปจากรอบก่อน (โดนวาร์ปกลางคัน) — รอของเข้ากระเป๋า 4 วิ + hydration แล้วนับต่อ + ส่ง
+-- พร้อมอัปเดต before_snapshot ของรอบปัจจุบัน (กันนับของดรอปเบิ้ลในช่วง 0..4 วิแรก)
 task.spawn(function()
     local waiting = false
     for _, m in ipairs(pending) do if m.needs_drops then waiting = true end end
     if not waiting then return end
     task.wait(4)
     if not is_current_instance() then return end
-    if finish_pending_drops() then flush_pending() end
+    wait_for_profile_hydration(4)
+    if not is_current_instance() then return end
+    local snap = take_snapshot()
+    if finish_pending_drops(snap) then
+        if type(on_startup_drops_finished) == "function" then
+            pcall(on_startup_drops_finished, snap)
+        end
+        flush_pending()
+    end
 end)
 
 -- ==========================================
@@ -2736,18 +2869,54 @@ if Loader.IsLobby then
     return
 end
 
-local before_snapshot = take_snapshot()
-pcall(build_dungeon) -- v3.24: เก็บทรัพยากรตั้งต้นของห้องดันเจี้ยนทันทีที่เริ่มด่าน
 local match_start = os.time()
 MATCH_STARTED_AT = match_start
+-- v3.29: รอข้อมูลโปรไฟล์ (_stats / owned_units) โหลดครบก่อนจับ before_snapshot
+wait_for_profile_hydration(HYDRATION_TIMEOUT)
+local before_snapshot = take_snapshot()
+pcall(build_dungeon) -- v3.24: เก็บทรัพยากรตั้งต้นของห้องดันเจี้ยนทันทีที่เริ่มด่าน
 local webhook_sent = false -- เจอว่าจบด่านแล้ว
 local current_match_id = nil -- id ของแมตช์ที่เก็บลงไฟล์แล้ว (รอนับของ)
+local match_ended_signal = false -- v3.29: ยืนยันว่าจบด่านจริง (show_results / Results GUI เปิด)
+local match_ended_clock = 0 -- v3.29: เวลา os.clock() ตอนจบด่าน (ใช้จัดการ Replay ไว < 3 วิ)
+local finalizing_ids = {} -- v3.29: กัน finalize_match_drops รันซ้ำบนแมตช์เดิม
+local replay_seq = 0 -- v3.29: กัน Replay ซ้อนกัน
+
+-- v3.3: ดูเฉพาะหน้าสรุปผลจริงของเกม (เดิมเดาจากชื่อ/ข้อความบนจอ ทำให้จับผิดตอนจบแต่ละ Wave)
+local function find_end_gui()
+    local known = (GUIService.results_ui and GUIService.results_ui.screenGUI)
+        or LocalPlayer.PlayerGui:FindFirstChild("Results")
+        or LocalPlayer.PlayerGui:FindFirstChild("ResultsUI")
+    if known and known.Enabled then return known end
+    return nil
+end
+
+-- v3.29: ถ้ารันสคริปต์ซ้ำขณะหน้าสรุปผลเปิดอยู่แล้ว ห้ามส่งแมตช์ซ้ำ ~0 วิ (รอเริ่มรอบใหม่)
+local started_on_results = (find_end_gui() ~= nil)
+if started_on_results then
+    webhook_sent = true
+    match_ended_signal = true
+    print("[AA Tracker] สคริปต์เริ่มทำงานขณะหน้าสรุปผลเปิดอยู่แล้ว — ข้ามการบันทึกซ้ำ รอเริ่มรอบถัดไป")
+end
+
+-- v3.29: หลัง finish_pending_drops ช่วงเปิดเกม (0..4 วิ) ให้ขยับ before_snapshot ขึ้นมาเป็น snap เดียวกัน กันนับของเบิ้ล
+on_startup_drops_finished = function(snap)
+    if not current_match_id and not webhook_sent and not started_on_results and type(snap) == "table" then
+        before_snapshot = snap
+    end
+end
 
 -- เก็บผลแมตช์ลงไฟล์ทันที (ไม่มีจังหวะรอ) — ถ้าเกมวาร์ปตอนนี้ ผลไม่หาย แค่นับของต่อทีหลัง
-local function stash_now()
+local function stash_now(forced_result)
     if current_match_id then return end
-    local okw, is_win = pcall(check_match_result)
-    if not okw then warn("[AA Tracker] อ่านผลแพ้/ชนะไม่ได้:", is_win); is_win = false end
+    local res_str
+    if forced_result == "left" then
+        res_str = "left"
+    else
+        local okw, is_win = pcall(check_match_result)
+        if not okw then warn("[AA Tracker] อ่านผลแพ้/ชนะไม่ได้:", is_win); is_win = false end
+        res_str = is_win and "win" or "lose"
+    end
     local oks, map_name, stage_name, wave_str, diff_str = pcall(get_stage_info)
     if not oks then
         warn("[AA Tracker] อ่านชื่อด่านไม่ได้:", map_name)
@@ -2760,10 +2929,10 @@ local function stash_now()
         map = map_name,
         act = stage_name,
         mode = diff_str,
-        result = is_win and "win" or "lose",
+        result = res_str,
         wave = (GAME_RESULT and tonumber(GAME_RESULT.waves)) or tonumber(wave_str),
         image = (function() local ok, v = pcall(current_map_image) return ok and v or nil end)(),
-        durationSec = os.time() - match_start,
+        durationSec = math.max(0, os.time() - match_start),
         rewards = {},
         endedAt = os.time(),
         needs_drops = true,
@@ -2774,18 +2943,26 @@ local function stash_now()
     end
     stash_match(entry)
     current_match_id = id
-    print("[AA Tracker] จบแมตช์:", map_name, is_win and "ชนะ" or "แพ้", "• Wave", tostring((GAME_RESULT and GAME_RESULT.waves) or wave_str), "— เก็บผลไว้แล้ว กำลังรอของเข้ากระเป๋า")
+    local label = (res_str == "win" and "ชนะ") or (res_str == "left" and "ออกกลางเกม") or "แพ้"
+    print("[AA Tracker] จบแมตช์:", map_name, label, "• Wave", tostring((GAME_RESULT and GAME_RESULT.waves) or wave_str), "— เก็บผลไว้แล้ว กำลังรอของเข้ากระเป๋า")
 end
 
--- รอให้ของรางวัลเข้ากระเป๋า แล้วนับของดรอป + ส่งเข้าเว็บ (ถ้าโดนวาร์ปกลางคัน สคริปต์รอบหน้านับต่อให้)
-local function finish_and_send()
-    task.wait(3)
-    if not is_current_instance() then return end
-    local id = current_match_id
+-- v3.29: รวมขั้นตอนสรุปของดรอป + ส่งเข้าเว็บ + ฝาก late drops แยกตาม match_id (ไม่พึ่ง global ที่อาจถูก Replay รีเซ็ตไปแล้ว)
+local function finalize_match_drops(match_id, match_before_snap, snap_override)
+    if not match_id or finalizing_ids[match_id] then return false, false end
     local m = nil
-    for _, x in ipairs(pending) do if x.id == id then m = x end end
-    if not m or not m.needs_drops then return end
-    local okd, drops = pcall(function() return calculate_drops(before_snapshot, take_snapshot()) end)
+    for _, x in ipairs(pending) do
+        if x.id == match_id then
+            m = x
+            break
+        end
+    end
+    if not m or not m.needs_drops or m.late then return false, false end
+    finalizing_ids[match_id] = true
+
+    local after_snap = snap_override or take_snapshot()
+    local base_snap = match_before_snap or m.before
+    local okd, drops = pcall(function() return calculate_drops(base_snap, after_snap) end)
     if not okd then warn("[AA Tracker] คำนวณของดรอปไม่ได้:", drops); drops = {} end
     m.rewards = drops_to_rewards(drops)
     if is_dungeon_match(m) or is_dungeon_now() then
@@ -2805,24 +2982,83 @@ local function finish_and_send()
             table.insert(lines, string.format("• **%s** `x%d`", d.label, d.amount))
         end
     end
-    local win = m.result == "win"
-    local okh, herr = pcall(send_webhook, win and "✅ **ชนะ (VICTORY)**" or "❌ **แพ้ (DEFEAT)**", win and 0x00FF7F or 0xFF3B3B, lines)
+    local title, color
+    if m.result == "win" then
+        title, color = "✅ **ชนะ (VICTORY)**", 0x00FF7F
+    elseif m.result == "left" then
+        title, color = "🚪 **ออกกลางเกม (LEFT)**", 0xF59E0B
+    else
+        title, color = "❌ **แพ้ (DEFEAT)**", 0xFF3B3B
+    end
+    local okh, herr = pcall(send_webhook, title, color, lines)
     if not okh then warn("[AA Tracker] ส่ง Discord ไม่สำเร็จ (ยังส่งเข้าเว็บต่อ):", herr) end
     print("[AA Tracker] ของดรอปตานี้", #m.rewards, "รายการ → ส่งเข้าเว็บ")
     send_match(m)
-    if m.dungeon or is_dungeon_match(m) then queue_late_drops(m) end
+    local queued_late = false
+    if m.dungeon or is_dungeon_match(m) then
+        queue_late_drops(m)
+        queued_late = true
+    end
+    return true, queued_late
 end
 
--- reason: "results" = เกมแจ้งจบด่าน/หน้าสรุปผลขึ้น, "teleport" = กำลังวาร์ปออก (เช่นสคริปต์อื่นพากลับ Lobby)
+-- รอให้ของรางวัลเข้ากระเป๋า แล้วนับของดรอป + ส่งเข้าเว็บ (ถ้าโดนวาร์ปกลางคัน สคริปต์รอบหน้านับต่อให้)
+local function finish_and_send(match_id, match_before_snap)
+    task.wait(3)
+    if not is_current_instance() then return end
+    finalize_match_drops(match_id, match_before_snap, nil)
+end
+
+-- reason: "results" = เกมแจ้งจบด่าน/หน้าสรุปผลขึ้น, "teleport" = กำลังวาร์ปออก (เช่นสคริปต์อื่นพากลับ Lobby หรือออกกลางคัน)
 local function on_match_finished(reason)
     if not is_current_instance() then return end
-    if not current_match_id then
-        local ok, err = pcall(stash_now)
+    if reason == "teleport" then
+        if Loader.IsLobby then return end
+        if current_match_id then return end
+        local real_end = match_ended_signal or (GAME_RESULT ~= nil) or (find_end_gui() ~= nil)
+        if real_end then
+            local ok, err = pcall(stash_now, nil)
+            if not ok then warn("[AA Tracker] เก็บผลแมตช์ไม่สำเร็จ:", err) end
+        else
+            -- v3.29: วาร์ปออกกลางด่านโดยยังไม่จบจริง → บันทึกเป็น "left" (ออกกลางเกม) แทน WIN หลอก
+            -- ถ้าเพิ่งโหลดเข้าด่านไม่ถึง 5 วิและยังไม่ถึงเวฟ 1 ให้ข้าม (กันแมตช์ขยะตอนวาร์ปหลุด)
+            local elapsed = os.time() - match_start
+            local w_obj = workspace:FindFirstChild("_wave_num")
+            local wave_num = w_obj and tonumber(w_obj.Value) or 0
+            if elapsed < 5 and wave_num < 1 then
+                print("[AA Tracker] วาร์ปออกก่อนเริ่มด่านจริง (< 5 วิ, Wave 0) — ข้ามการบันทึก")
+                return
+            end
+            local ok, err = pcall(stash_now, "left")
+            if not ok then warn("[AA Tracker] เก็บผลแมตช์ออกกลางเกมไม่สำเร็จ:", err) end
+        end
+        return
+    end
+
+    match_ended_signal = true
+    match_ended_clock = os.clock()
+    if current_match_id then
+        -- ถ้าก่อนหน้านี้โดน OnTeleport ล้มเหลวจนค้างเป็น "left" ไว้ แล้วจบด่านจริงตามมา อัปเกรดผลให้ถูกต้อง
+        for _, x in ipairs(pending) do
+            if x.id == current_match_id and x.result == "left" and x.needs_drops then
+                local okw, is_win = pcall(check_match_result)
+                x.result = (okw and is_win) and "win" or "lose"
+                x.durationSec = math.max(0, os.time() - match_start)
+                x.endedAt = os.time()
+                if GAME_RESULT and tonumber(GAME_RESULT.waves) then x.wave = tonumber(GAME_RESULT.waves) end
+                save_pending()
+                break
+            end
+        end
+    else
+        local ok, err = pcall(stash_now, nil)
         if not ok then warn("[AA Tracker] เก็บผลแมตช์ไม่สำเร็จ:", err) end
     end
-    if reason == "teleport" or webhook_sent then return end
+    if webhook_sent then return end
     webhook_sent = true
-    task.spawn(finish_and_send)
+    local mid = current_match_id
+    local msnap = before_snapshot
+    task.spawn(finish_and_send, mid, msnap)
 end
 
 -- v3.2: ดักตอนเกมแจ้ง "จบด่าน" (รู้แพ้/ชนะ + จำนวน Wave ที่ผ่านจากเกมโดยตรง ไม่ต้องเดาจากข้อความบนจอ)
@@ -2861,7 +3097,7 @@ task.spawn(function()
     warn("[AA Tracker] หา results_ui ของเกมไม่เจอ — ใช้วิธีดูหน้าจอแทน")
 end)
 
--- v3.0: จับตอนเกมวาร์ป (จบด่านแล้วกลับ Lobby อัตโนมัติ) — เกิดก่อนสคริปต์ถูกหยุด
+-- v3.0 / v3.29: จับตอนเกมวาร์ป (จบด่านแล้วกลับ Lobby หรือออกกลางคัน) — เกิดก่อนสคริปต์ถูกหยุด
 pcall(function()
     LocalPlayer.OnTeleport:Connect(function(state)
         if state == Enum.TeleportState.Started or state == Enum.TeleportState.InProgress then
@@ -2869,15 +3105,6 @@ pcall(function()
         end
     end)
 end)
-
--- v3.3: ดูเฉพาะหน้าสรุปผลจริงของเกม (เดิมเดาจากชื่อ/ข้อความบนจอ ทำให้จับผิดตอนจบแต่ละ Wave)
-local function find_end_gui()
-    local known = (GUIService.results_ui and GUIService.results_ui.screenGUI)
-        or LocalPlayer.PlayerGui:FindFirstChild("Results")
-        or LocalPlayer.PlayerGui:FindFirstChild("ResultsUI")
-    if known and known.Enabled then return known end
-    return nil
-end
 
 task.spawn(function()
     local results_gui = (GUIService.results_ui and GUIService.results_ui.screenGUI)
@@ -2895,22 +3122,60 @@ task.spawn(function()
                 on_match_finished("results")
             else
                 -- เริ่มรอบใหม่ (เช่นกด Replay / ห้องดันเจี้ยนถัดไป)
-                task.wait(1)
-                local snap = take_snapshot()
-                -- v3.14: ของจากหีบที่เปิดระหว่างรอ → นับให้ห้องก่อนหน้า แล้วส่งอัปเดต
-                pcall(function() if finish_pending_drops(snap) then flush_pending() end end)
-                before_snapshot = snap
+                -- v3.29: จับข้อมูลรอบก่อนไว้ก่อนรีเซ็ตสถานะรอบใหม่ เพื่อไม่ให้ Replay ไว (< 3 วิ) ทำของดรอปหายหรือข้าม queue_late_drops
+                replay_seq = replay_seq + 1
+                local my_seq = replay_seq
+                local prev_id = current_match_id
+                local prev_before = before_snapshot
+                local prev_ended = match_ended_clock
+                local prev_initial_pending = false
+                if prev_id then
+                    for _, x in ipairs(pending) do
+                        if x.id == prev_id and x.needs_drops and not x.late then
+                            prev_initial_pending = true
+                            break
+                        end
+                    end
+                end
+
                 match_start = os.time()
                 MATCH_STARTED_AT = match_start
                 webhook_sent = false
                 current_match_id = nil
+                match_ended_signal = false
+                match_ended_clock = 0
                 GAME_RESULT = nil
+                started_on_results = false
                 dungeon_start_res = nil
                 pcall(build_dungeon)
+
+                local wait_sec = 1
+                if prev_initial_pending and prev_ended > 0 then
+                    wait_sec = math.max(1, math.min(3, 3 - (os.clock() - prev_ended)))
+                end
+                task.wait(wait_sec)
+                if not is_current_instance() or replay_seq ~= my_seq then return end
+
+                local snap = take_snapshot()
+                if not current_match_id and not webhook_sent and replay_seq == my_seq then
+                    before_snapshot = snap
+                end
+                local queued_late = false
+                if prev_id then
+                    local okf, _, ql = pcall(finalize_match_drops, prev_id, prev_before, snap)
+                    if okf and ql then queued_late = true end
+                end
+                -- v3.14: ของจากหีบที่เปิดระหว่างรอ → นับให้ห้องก่อนหน้า แล้วส่งอัปเดต (ข้าม prev_id ถ้าเพิ่งฝาก late ตะกี้)
+                local skip_id = (queued_late or prev_initial_pending) and prev_id or nil
+                pcall(function() if finish_pending_drops(snap, skip_id) then flush_pending() end end)
             end
         end)
-        if results_gui.Enabled then
-            on_match_finished("results")
+        if results_gui.Enabled and not match_ended_signal and not GAME_RESULT then
+            -- v3.29: หน้าสรุปผลเปิดค้างอยู่ตั้งแต่เริ่มรันสคริปต์ → ไม่ส่งแมตช์ซ้ำ ~0 วิ
+            started_on_results = true
+            webhook_sent = true
+            match_ended_signal = true
+            print("[AA Tracker] หน้าสรุปผลเปิดค้างอยู่ตั้งแต่เริ่มสคริปต์ — ข้ามการส่งซ้ำ รอเริ่มรอบใหม่")
         end
     end
 end)
