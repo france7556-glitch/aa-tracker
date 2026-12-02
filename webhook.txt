@@ -11,7 +11,7 @@ local SYNC_INTERVAL = 5                                     -- ส่งข้�
 local SHOW_ALL_INVENTORY = true        -- (Discord) true = แสดงไอเทมทั้งหมดในกระเป๋า
 local TEST_ON_EXECUTE = false          -- (Discord) true = ส่งข้อความทดสอบทันทีที่รัน
 local AUTO_RERUN = true               -- true = หลังวาร์ปเข้าด่าน/กลับ Lobby ให้สคริปต์รันตัวเองใหม่อัตโนมัติ (v2.0)
-local SCRIPT_VERSION = "aa-webhook-3.30"
+local SCRIPT_VERSION = "aa-webhook-3.31"
 print("[AA Tracker] เริ่มทำงาน " .. SCRIPT_VERSION .. " — ถ้าเห็นข้อความนี้แปลว่าสคริปต์รันได้")
 
 -- ค่าที่ส่งต่อมาจากรอบก่อนวาร์ป (ตอนสคริปต์รันตัวเองใหม่หลังวาร์ป) จะทับค่าด้านบน
@@ -1192,14 +1192,16 @@ end
 
 local function relic_collect_stats(tbl, stats, seen, depth)
     if type(tbl) ~= "table" or (depth or 0) > 3 or #stats >= 12 then return end
-    -- รูปแบบ list ของตารางสเตตัส เช่น { { _t = "damage", _d = 0.185 }, ... }
+    -- รูปแบบ list ของตารางสเตตัส เช่น { { _t = "damage", _d = 0.185 }, { "magic_damage", 0.04 }, ... }
     if #tbl > 0 then
         for _, item in ipairs(tbl) do
             if type(item) == "table" then
-                local t = item._t or item.type or item.stat or item.name or item.id or item.key
-                local v = item._d or item.value or item.amount or item.val or item.bonus
+                local t = item._t or item.type or item.stat or item.stat_id or item.name or item.id or item.key or (type(item[1]) == "string" and item[1] or nil)
+                local v = item._d or item._v or item.value or item.amount or item.val or item.bonus or item.roll or item.pct or item.percent or item.mult or item.power or item.strength or item.num or (type(item[1]) == "string" and item[2] or nil)
                 if t and tonumber(v) then
                     relic_push_stat(stats, seen, t, v, item.label, item.unit)
+                else
+                    relic_collect_stats(item, stats, seen, (depth or 0) + 1)
                 end
             end
         end
@@ -1211,12 +1213,12 @@ local function relic_collect_stats(tbl, stats, seen, depth)
             if type(v) == "number" then
                 relic_push_stat(stats, seen, ks, v)
             elseif type(v) == "table" then
-                if lk == "_d" or lk == "stats" or lk == "buffs" or lk == "modifiers" or lk == "bonuses"
-                    or lk == "substats" or lk == "sub_stats" or lk == "main_stat" or lk == "rolled_stats"
-                    or lk == "attributes" or lk == "stat_bonuses" then
+                local num_v = tonumber(v._d or v._v or v.value or v.amount or v.val or v.bonus or v.roll or v.pct or v.mult)
+                if num_v and (v.type or v.stat or v.stat_id or not next(v, next(v))) then
+                    relic_push_stat(stats, seen, v.type or v.stat or v.stat_id or ks, num_v, v.label, v.unit)
+                else
+                    -- v3.31: ไล่ลง sub-table ทุกตัวที่ไม่ใช่ metadata (กันพลาดชื่อคีย์ที่ไม่คาดคิดในเกม)
                     relic_collect_stats(v, stats, seen, (depth or 0) + 1)
-                elseif tonumber(v.value or v.amount or v._d) then
-                    relic_push_stat(stats, seen, v.type or v.stat or ks, v.value or v.amount or v._d, v.label, v.unit)
                 end
             end
         end
@@ -1374,7 +1376,7 @@ local function build_relic_entry(u_item, raw_inline, units_tbl)
 end
 
 local function build_relic_index(units_tbl, col_data)
-    local idx = { by_uuid = {}, by_unit = {}, other_by_uuid = {} }
+    local idx = { by_uuid = {}, by_unit = {}, other_by_uuid = {}, by_item_id = {} }
     pcall(function()
         if not units_tbl or not col_data then
             local cd, ut = get_collection()
@@ -1390,6 +1392,12 @@ local function build_relic_index(units_tbl, col_data)
                     local entry, eq_unit = build_relic_entry(u_item, nil, units_tbl)
                     if entry then
                         local uid = u_item.uuid and tostring(u_item.uuid) or tostring(k)
+                        if u_item.item_id then
+                            local iid = tostring(u_item.item_id)
+                            if not idx.by_item_id[iid] or eq_unit or (entry.stats and not idx.by_item_id[iid].stats) then
+                                idx.by_item_id[iid] = entry
+                            end
+                        end
                         if is_relic_item(info, u_item) or eq_unit then
                             idx.by_uuid[uid] = entry
                             if eq_unit then idx.by_unit[eq_unit] = entry end
@@ -1493,6 +1501,7 @@ local function resolve_unit_relic(u, relic_index, unit_uuid)
         if type(c) == "string" and c ~= "" then
             if idx.by_uuid[c] then return idx.by_uuid[c] end
             if idx.other_by_uuid[c] then return idx.other_by_uuid[c] end
+            if idx.by_item_id and idx.by_item_id[c] then return idx.by_item_id[c] end
             local info = Items[c] or (type(RelicsData) == "table" and RelicsData[c])
             if type(info) == "table" then
                 local entry = build_relic_entry({ item_id = c })
