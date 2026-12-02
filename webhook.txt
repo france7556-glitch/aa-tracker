@@ -11,7 +11,7 @@ local SYNC_INTERVAL = 5                                     -- ส่งข้�
 local SHOW_ALL_INVENTORY = true        -- (Discord) true = แสดงไอเทมทั้งหมดในกระเป๋า
 local TEST_ON_EXECUTE = false          -- (Discord) true = ส่งข้อความทดสอบทันทีที่รัน
 local AUTO_RERUN = true               -- true = หลังวาร์ปเข้าด่าน/กลับ Lobby ให้สคริปต์รันตัวเองใหม่อัตโนมัติ (v2.0)
-local SCRIPT_VERSION = "aa-webhook-3.29"
+local SCRIPT_VERSION = "aa-webhook-3.30"
 print("[AA Tracker] เริ่มทำงาน " .. SCRIPT_VERSION .. " — ถ้าเห็นข้อความนี้แปลว่าสคริปต์รันได้")
 
 -- ค่าที่ส่งต่อมาจากรอบก่อนวาร์ป (ตอนสคริปต์รันตัวเองใหม่หลังวาร์ป) จะทับค่าด้านบน
@@ -60,11 +60,15 @@ local WeatherData = nil
 pcall(function() WeatherData = Loader.load_data(script, "Weather") end)
 local DefensesData = nil
 pcall(function() DefensesData = Loader.load_data(script, "Defenses") end)
-local RelicsData = nil
+local RelicsData, RelicServiceClient = nil, nil
 pcall(function()
-    for _, nm in ipairs({ "Relics", "RelicData", "Artifacts" }) do
+    for _, nm in ipairs({ "Relics", "RelicData", "Artifacts", "RelicItems", "Equipment" }) do
         local ok, d = pcall(Loader.load_data, script, nm)
         if ok and type(d) == "table" then RelicsData = d break end
+    end
+    for _, nm in ipairs({ "RelicServiceClient", "RelicService", "EquipmentServiceClient" }) do
+        local ok, svc = pcall(Loader.load_client_service, script, nm)
+        if ok and type(svc) == "table" then RelicServiceClient = svc break end
     end
 end)
 
@@ -1142,14 +1146,18 @@ local function extract_asset_id(info, folder_name, key)
     return ok and res or nil
 end
 
--- v3.26: แกะข้อมูล Relic ที่สวมใส่บนยูนิต (ชื่อ / ระดับ / เลเวล / สเตตัส / Passive / รูป)
+-- v3.26 / v3.30: แกะข้อมูล Relic ที่สวมใส่บนยูนิต (ชื่อ / ระดับ / เลเวล / สเตตัส / Passive / รูป)
 local RELIC_META_SKIP = {
-    _e = true, equipped = true, equipped_unit = true, equipped_to = true, unit = true, unit_uuid = true,
-    owner = true, owner_uuid = true, assigned_unit = true, level = true, lv = true, l = true,
-    xp = true, x = true, exp = true, uuid = true, id = true, item_id = true, rarity = true,
-    tier = true, locked = true, favorite = true, fav = true, slot = true, created_at = true,
-    timestamp = true, name = true, desc = true, description = true, passive = true, passive_desc = true,
-    icon = true, image = true, count = true, amount = true,
+    _e = true, _u = true, _unit = true, equipped = true, equipped_unit = true, equipped_unit_uuid = true,
+    _equipped_unit = true, _equipped_unit_uuid = true, equipped_to = true, equipped_by = true,
+    unit = true, unit_uuid = true, owner = true, owner_uuid = true, assigned_unit = true, holder = true, bound_unit = true,
+    level = true, lv = true, l = true, xp = true, x = true, exp = true, uuid = true, id = true, item_id = true,
+    rarity = true, rarity_weight = true, tier = true, locked = true, favorite = true, fav = true, slot = true,
+    slot_index = true, created_at = true, timestamp = true, name = true, desc = true, description = true,
+    passive = true, passive_desc = true, icon = true, image = true, count = true, amount = true,
+    price = true, sell_price = true, max_stack = true, sort_order = true, order = true, weight = true,
+    scale = true, version = true, is_relic = true, relic = true, can_trade = true, tradeable = true, tradable = true,
+    hidden = true, deprecated = true,
 }
 
 local function relic_push_stat(stats, seen, raw_type, raw_val, raw_label, raw_unit)
@@ -1222,17 +1230,37 @@ local function is_relic_item(info, u_item)
         if ud._unique_relic_data or ud._unique_artifact_data then return true end
         for k in pairs(ud) do
             local lk = string.lower(tostring(k))
-            if string.find(lk, "relic", 1, true) or string.find(lk, "artifact", 1, true) then return true end
+            if string.find(lk, "relic", 1, true) or string.find(lk, "artifact", 1, true) or string.find(lk, "equip", 1, true) then
+                return true
+            end
         end
     end
-    if type(info) == "table" and type(info.item_group) == "string" then
-        local lg = string.lower(info.item_group)
-        if string.find(lg, "relic", 1, true) or string.find(lg, "artifact", 1, true) then return true end
+    local iid = u_item.item_id
+    if type(RelicsData) == "table" and iid and RelicsData[iid] ~= nil then return true end
+    if type(iid) == "string" then
+        local li = string.lower(iid)
+        if string.find(li, "relic", 1, true) or string.find(li, "artifact", 1, true) then return true end
+    end
+    if type(info) == "table" then
+        if info.is_relic or info.relic or info.relic_data or info.relic_stats or info.relic_passive or info.equip_slot then
+            return true
+        end
+        if type(info.usage) == "table" and (info.usage._relic or info.usage.relic or info.usage._artifact) then
+            return true
+        end
+        for _, field in ipairs({ info.item_group, info.category, info.type }) do
+            if type(field) == "string" then
+                local lg = string.lower(field)
+                if string.find(lg, "relic", 1, true) or string.find(lg, "artifact", 1, true) or string.find(lg, "equip", 1, true) then
+                    return true
+                end
+            end
+        end
     end
     return false
 end
 
-local function build_relic_entry(u_item, raw_inline)
+local function build_relic_entry(u_item, raw_inline, units_tbl)
     local src_item = type(u_item) == "table" and u_item or (type(raw_inline) == "table" and raw_inline or nil)
     if not src_item then return nil, nil end
     local ud = type(src_item._unique_item_data) == "table" and src_item._unique_item_data or nil
@@ -1245,7 +1273,7 @@ local function build_relic_entry(u_item, raw_inline)
             for k, v in pairs(ud) do
                 if type(v) == "table" then
                     local lk = string.lower(tostring(k))
-                    if string.find(lk, "relic", 1, true) or string.find(lk, "artifact", 1, true) then
+                    if string.find(lk, "relic", 1, true) or string.find(lk, "artifact", 1, true) or string.find(lk, "equip", 1, true) then
                         rd = v
                         break
                     end
@@ -1273,9 +1301,12 @@ local function build_relic_entry(u_item, raw_inline)
         local ok, lv = pcall(UnitServiceCore.calculate_level, item_id, tonumber(data.xp or data.x))
         if ok and tonumber(lv) then level = math.max(1, math.floor(tonumber(lv))) end
     end
+    local info_usage = (type(info) == "table" and type(info.usage) == "table") and info.usage or nil
     local passive = clean_richtext(
-        (type(data) == "table" and (data.passive or data.passive_desc))
+        (type(data) == "table" and (data.passive or data.passive_desc or data.effect))
             or (type(cfg) == "table" and (cfg.passive or cfg.passive_desc or cfg.effect or cfg.description or cfg.desc))
+            or (type(info) == "table" and (info.passive or info.passive_desc or info.relic_passive or info.effect))
+            or (info_usage and (info_usage.passive or info_usage.passive_desc or info_usage.effect))
             or nil
     )
     local desc = clean_richtext(type(info) == "table" and (info.description or info.desc) or nil)
@@ -1285,6 +1316,11 @@ local function build_relic_entry(u_item, raw_inline)
     relic_collect_stats(data, stats, seen, 0)
     if ud and ud ~= data then relic_collect_stats(ud, stats, seen, 0) end
     if type(cfg) == "table" then relic_collect_stats(cfg, stats, seen, 1) end
+    if type(info) == "table" then
+        for _, sub in ipairs({ info.stats, info.buffs, info.modifiers, info.relic_stats, info.bonuses, info.stat_bonuses, info_usage }) do
+            if type(sub) == "table" then relic_collect_stats(sub, stats, seen, 1) end
+        end
+    end
 
     local image = extract_asset_id(info, "ItemIcons", item_id)
         or extract_asset_id(cfg, "RelicIcons", item_id)
@@ -1292,14 +1328,36 @@ local function build_relic_entry(u_item, raw_inline)
 
     local eq_unit = nil
     for _, candidate in ipairs({
-        data._e, data.equipped_unit, data.equipped_to, data.unit_uuid, data.unit, data.owner_uuid, data.assigned_unit,
-        ud and ud._e, ud and ud.equipped_unit, ud and ud.unit_uuid,
-        src_item.equipped_unit, src_item.unit_uuid,
+        data._e, data.equipped_unit, data.equipped_unit_uuid, data._equipped_unit, data._equipped_unit_uuid,
+        data.equipped_to, data.unit_uuid, data.unit, data._unit, data._u, data.owner_uuid, data.assigned_unit,
+        data.equipped_by, data.holder, data.bound_unit,
+        ud and ud._e, ud and ud.equipped_unit, ud and ud.equipped_unit_uuid, ud and ud._equipped_unit,
+        ud and ud.equipped_to, ud and ud.unit_uuid, ud and ud.unit, ud and ud._u,
+        src_item._e, src_item.equipped_unit, src_item.equipped_unit_uuid, src_item._equipped_unit,
+        src_item.equipped_to, src_item.unit_uuid, src_item.unit, src_item.owner_uuid,
     }) do
         if type(candidate) == "string" and candidate ~= "" then
             eq_unit = candidate
             break
         end
+    end
+    -- v3.30: ถ้าชื่อคีย์ไม่ตรงรายการด้านบน ไล่หาค่า string ภายในไอเทมที่ตรงกับ UUID ของยูนิตในคลัง (owned_units)
+    if not eq_unit and type(units_tbl) == "table" then
+        local function find_unit_uuid(tbl, depth)
+            if type(tbl) ~= "table" or depth > 3 then return nil end
+            for k, v in pairs(tbl) do
+                if k ~= "uuid" and k ~= "item_id" and k ~= "id" then
+                    if type(v) == "string" and v ~= "" and units_tbl[v] ~= nil then
+                        return v
+                    elseif type(v) == "table" then
+                        local hit = find_unit_uuid(v, depth + 1)
+                        if hit then return hit end
+                    end
+                end
+            end
+            return nil
+        end
+        eq_unit = find_unit_uuid(src_item, 0)
     end
 
     local entry = {
@@ -1315,19 +1373,107 @@ local function build_relic_entry(u_item, raw_inline)
     return entry, eq_unit
 end
 
-local function build_relic_index()
-    local idx = { by_uuid = {}, by_unit = {} }
+local function build_relic_index(units_tbl, col_data)
+    local idx = { by_uuid = {}, by_unit = {}, other_by_uuid = {} }
     pcall(function()
+        if not units_tbl or not col_data then
+            local cd, ut = get_collection()
+            col_data = col_data or cd
+            units_tbl = units_tbl or ut
+        end
         local inv_data = GUIService.session.inventory.inventory_profile_data
         for k, u_item in pairs(inv_data.unique_items or {}) do
             if type(u_item) == "table" then
                 local info = Items[u_item.item_id]
-                if is_relic_item(info, u_item) then
-                    local entry, eq_unit = build_relic_entry(u_item)
+                local cat = unique_category(info, u_item)
+                if cat ~= "portals" and cat ~= "skins" and cat ~= "Charm" and cat ~= "Defense" then
+                    local entry, eq_unit = build_relic_entry(u_item, nil, units_tbl)
                     if entry then
                         local uid = u_item.uuid and tostring(u_item.uuid) or tostring(k)
-                        idx.by_uuid[uid] = entry
-                        if eq_unit then idx.by_unit[eq_unit] = entry end
+                        if is_relic_item(info, u_item) or eq_unit then
+                            idx.by_uuid[uid] = entry
+                            if eq_unit then idx.by_unit[eq_unit] = entry end
+                        else
+                            idx.other_by_uuid[uid] = entry
+                        end
+                    end
+                end
+            end
+        end
+
+        -- v3.30: ตรวจตาราง mapping แยก (เช่น equipped_relics / unit_relics / relics ใน collection_profile_data, inventory_profile_data, session)
+        local function resolve_ref(ref)
+            if type(ref) == "string" and ref ~= "" then
+                if idx.by_uuid[ref] then return idx.by_uuid[ref] end
+                if idx.other_by_uuid[ref] then return idx.other_by_uuid[ref] end
+                local info = Items[ref] or (type(RelicsData) == "table" and RelicsData[ref])
+                if type(info) == "table" then
+                    local entry = build_relic_entry({ item_id = ref }, nil, units_tbl)
+                    if entry then return entry end
+                end
+            elseif type(ref) == "table" then
+                local r = ref.uuid or ref.relic_uuid or ref.item_uuid or ref.id
+                if type(r) == "string" then
+                    if idx.by_uuid[r] then return idx.by_uuid[r] end
+                    if idx.other_by_uuid[r] then return idx.other_by_uuid[r] end
+                end
+                local entry = build_relic_entry(ref, ref, units_tbl)
+                if entry then return entry end
+            end
+            return nil
+        end
+
+        local function scan_equip_map(tbl)
+            if type(tbl) ~= "table" or type(units_tbl) ~= "table" then return end
+            for mk, mv in pairs(tbl) do
+                local sk = tostring(mk)
+                if units_tbl[sk] ~= nil then
+                    if not idx.by_unit[sk] then
+                        local entry = resolve_ref(mv)
+                        if not entry and type(mv) == "table" then
+                            for _, sub in pairs(mv) do
+                                entry = resolve_ref(sub)
+                                if entry then break end
+                            end
+                        end
+                        if entry then idx.by_unit[sk] = entry end
+                    end
+                elseif type(mv) == "string" and units_tbl[mv] ~= nil then
+                    if not idx.by_unit[mv] then
+                        local entry = resolve_ref(sk)
+                        if entry then idx.by_unit[mv] = entry end
+                    end
+                elseif type(mv) == "table" then
+                    local u_ref = mv.unit_uuid or mv.equipped_unit or mv.equipped_unit_uuid or mv.unit or mv._e
+                    if type(u_ref) == "string" and units_tbl[u_ref] ~= nil and not idx.by_unit[u_ref] then
+                        local r_ref = mv.relic_uuid or mv.relic or mv.item_uuid or mv.item_id or mv.uuid or mv
+                        local entry = resolve_ref(r_ref)
+                        if entry then idx.by_unit[u_ref] = entry end
+                    end
+                end
+            end
+        end
+
+        local SKIP_MAPS = {
+            equipped_units = true, owned_units = true, units = true,
+            equipped_skins = true, equipped_cosmetics = true, equipped_charms = true, equipped_defenses = true,
+        }
+        for _, root in ipairs({ col_data, inv_data, GUIService.session }) do
+            if type(root) == "table" then
+                for k, v in pairs(root) do
+                    local lk = string.lower(tostring(k))
+                    if type(v) == "table" and not SKIP_MAPS[lk] then
+                        if string.find(lk, "relic", 1, true) or string.find(lk, "artifact", 1, true) or string.find(lk, "equipped_item", 1, true) then
+                            scan_equip_map(v)
+                            for sk, sv in pairs(v) do
+                                if type(sv) == "table" and string.find(string.lower(tostring(sk)), "profile", 1, true) then
+                                    scan_equip_map(sv)
+                                    for pk, pv in pairs(sv) do
+                                        if type(pv) == "table" then scan_equip_map(pv) end
+                                    end
+                                end
+                            end
+                        end
                     end
                 end
             end
@@ -1336,32 +1482,100 @@ local function build_relic_index()
     return idx
 end
 
-local function resolve_unit_relic(u, relic_index)
+local function resolve_unit_relic(u, relic_index, unit_uuid)
     if type(u) ~= "table" then return nil end
-    local idx = relic_index or { by_uuid = {}, by_unit = {} }
-    local fm = type(u.further_modifiers) == "table" and u.further_modifiers or nil
-    local candidates = {
-        u.relic, u.equipped_relic, u.relic_uuid, u.relic_id, u.artifact, u.equipped_artifact,
-        fm and fm.relic, fm and fm.equipped_relic, fm and fm.relic_uuid, fm and fm.artifact,
-    }
-    for _, c in ipairs(candidates) do
+    local idx = relic_index or { by_uuid = {}, by_unit = {}, other_by_uuid = {} }
+    local uid = (type(unit_uuid) == "string" and unit_uuid ~= "" and unit_uuid)
+        or (u.uuid and tostring(u.uuid) or nil)
+    if uid and idx.by_unit[uid] then return idx.by_unit[uid] end
+
+    local function match_ref(c)
         if type(c) == "string" and c ~= "" then
             if idx.by_uuid[c] then return idx.by_uuid[c] end
+            if idx.other_by_uuid[c] then return idx.other_by_uuid[c] end
             local info = Items[c] or (type(RelicsData) == "table" and RelicsData[c])
             if type(info) == "table" then
                 local entry = build_relic_entry({ item_id = c })
                 if entry then return entry end
             end
         elseif type(c) == "table" then
-            local ref = c.uuid or c.relic_uuid or c.id
-            if type(ref) == "string" and idx.by_uuid[ref] then return idx.by_uuid[ref] end
-            local entry = build_relic_entry(c, c)
-            if entry then return entry end
+            local ref = c.uuid or c.relic_uuid or c.item_uuid or c.id
+            if type(ref) == "string" then
+                if idx.by_uuid[ref] then return idx.by_uuid[ref] end
+                if idx.other_by_uuid[ref] then return idx.other_by_uuid[ref] end
+            end
+            if c.item_id or c.relic_id or c._unique_item_data or c.name then
+                local entry = build_relic_entry(c, c)
+                if entry then return entry end
+            end
+            -- รองรับตาราง list/map เช่น relics = { "uuid-1" } หรือ { slot1 = "uuid-1" }
+            for k, v in pairs(c) do
+                local hit = match_ref(v)
+                if hit then return hit end
+                if v == true and type(k) == "string" and (idx.by_uuid[k] or idx.other_by_uuid[k]) then
+                    return idx.by_uuid[k] or idx.other_by_uuid[k]
+                end
+            end
+        end
+        return nil
+    end
+
+    -- 1) เรียก service ของเกมโดยตรงถ้ามี
+    if uid then
+        for _, svc in ipairs({ RelicServiceClient, UnitCollectionServiceClient }) do
+            if type(svc) == "table" then
+                for _, fn_name in ipairs({ "get_equipped_relic", "get_unit_relic", "get_relic_for_unit", "get_relic_on_unit" }) do
+                    local fn = svc[fn_name]
+                    if type(fn) == "function" then
+                        local ok, res = pcall(fn, uid)
+                        if ok and res ~= nil then
+                            local hit = match_ref(res)
+                            if hit then return hit end
+                        end
+                    end
+                end
+            end
         end
     end
-    local unit_uuid = u.uuid and tostring(u.uuid) or nil
-    if unit_uuid and idx.by_unit[unit_uuid] then return idx.by_unit[unit_uuid] end
-    return nil
+
+    -- 2) ตรวจฟิลด์ที่รู้จักบนตัวยูนิตและ further_modifiers
+    local fm = type(u.further_modifiers) == "table" and u.further_modifiers or nil
+    local candidates = {
+        u.relic, u.equipped_relic, u.equipped_relic_uuid, u.relic_uuid, u.relic_id, u.relics, u.equipped_relics,
+        u.artifact, u.equipped_artifact, u.equipped_item, u.equipped_items, u.unique_item_uuid, u.equipped_unique_item,
+        u.equipment, u.gear, u.accessory, u._relic, u._equipped_relic, u.relic_slot, u.relic_data,
+        fm and fm.relic, fm and fm.equipped_relic, fm and fm.equipped_relic_uuid, fm and fm.relic_uuid,
+        fm and fm.relic_id, fm and fm.relics, fm and fm.equipped_relics, fm and fm.artifact,
+        fm and fm.equipped_item, fm and fm.equipped_items, fm and fm.equipment, fm and fm.relic_data,
+    }
+    for _, c in ipairs(candidates) do
+        local hit = match_ref(c)
+        if hit then return hit end
+    end
+
+    -- 3) Universal fallback: ไล่หาค่า UUID บนตัวยูนิต (depth <= 3) ที่ตรงกับ unique_items (ข้ามสกิน/trait)
+    local SKIP_UNIT_KEYS = {
+        uuid = true, unit_id = true, trait_stats = true, traits = true,
+        skin = true, skins = true, equipped_skin = true, cosmetic = true, cosmetics = true, equipped_cosmetic = true,
+        limit_break = true,
+    }
+    local function scan_unit_for_relic(tbl, depth)
+        if type(tbl) ~= "table" or depth > 3 then return nil end
+        for k, v in pairs(tbl) do
+            local lk = string.lower(tostring(k))
+            if not SKIP_UNIT_KEYS[lk] and not string.find(lk, "skin", 1, true) and not string.find(lk, "cosmetic", 1, true) then
+                if type(v) == "string" and v ~= "" then
+                    if idx.by_uuid[v] then return idx.by_uuid[v] end
+                    if idx.other_by_uuid[v] then return idx.other_by_uuid[v] end
+                elseif type(v) == "table" then
+                    local hit = scan_unit_for_relic(v, depth + 1)
+                    if hit then return hit end
+                end
+            end
+        end
+        return nil
+    end
+    return scan_unit_for_relic(u, 0)
 end
 
 -- v3.26: ข้อมูลดิบของ Relic บนยูนิตและในกระเป๋า ไว้ให้แอดมินตรวจโครงสร้างจริงในเกม
@@ -1382,41 +1596,58 @@ local function build_relic_probe()
         for k, x in pairs(v) do n = n + 1 if n > 50 then o["..."] = "more" break end o[tostring(k)] = dump(x, depth - 1) end
         return o
     end
-    local p = { relics = {}, unit_relic_fields = {}, modules = {}, gui_texts = {} }
+    local p = { relics = {}, other_uniques = {}, unit_relic_fields = {}, team_unit_keys = {}, col_keys = {}, inv_keys = {}, sess_keys = {}, modules = {}, gui_texts = {} }
     pcall(function()
         local inv_data = GUIService.session.inventory.inventory_profile_data
+        for k, v in pairs(inv_data or {}) do table.insert(p.inv_keys, tostring(k) .. ":" .. type(v)) end
+        for k, v in pairs(GUIService.session or {}) do table.insert(p.sess_keys, tostring(k) .. ":" .. type(v)) end
         for _, u_item in pairs(inv_data.unique_items or {}) do
             if type(u_item) == "table" then
                 local info = Items[u_item.item_id]
+                local cat = unique_category(info, u_item)
                 if is_relic_item(info, u_item) and #p.relics < 6 then
                     table.insert(p.relics, { item_id = tostring(u_item.item_id), raw = dump(u_item, 5), info = dump(info, 3) })
+                elseif cat ~= "portals" and cat ~= "skins" and cat ~= "Charm" and cat ~= "Defense" and #p.other_uniques < 6 then
+                    table.insert(p.other_uniques, { item_id = tostring(u_item.item_id), raw = dump(u_item, 4), info = dump(info, 2) })
                 end
             end
         end
     end)
     pcall(function()
         local col_data, units_tbl = get_collection()
+        for k, v in pairs(col_data or {}) do table.insert(p.col_keys, tostring(k) .. ":" .. type(v)) end
         for slot_num = 1, TEAM_SLOTS do
             local slot = tostring(slot_num)
-            local u = nil
+            local u, slot_uuid = nil, nil
             if UnitCollectionServiceClient and UnitCollectionServiceClient.get_unit_in_equipped_slot then
-                local ok, _, unit = pcall(UnitCollectionServiceClient.get_unit_in_equipped_slot, slot)
-                if ok then u = unit end
+                local ok, first_ret, unit = pcall(UnitCollectionServiceClient.get_unit_in_equipped_slot, slot)
+                if ok and type(unit) == "table" then
+                    u = unit
+                    if type(first_ret) == "string" and first_ret ~= "" then slot_uuid = first_ret end
+                end
             end
-            if not u and col_data and type(col_data.equipped_units) == "table" and type(units_tbl) == "table" then
-                local uuid = col_data.equipped_units[slot] or col_data.equipped_units[slot_num]
-                u = uuid and units_tbl[uuid]
+            if col_data and type(col_data.equipped_units) == "table" then
+                local eq_uuid = col_data.equipped_units[slot] or col_data.equipped_units[slot_num]
+                if type(eq_uuid) == "string" and eq_uuid ~= "" then
+                    if not slot_uuid or (type(units_tbl) == "table" and not units_tbl[slot_uuid] and units_tbl[eq_uuid]) then
+                        slot_uuid = eq_uuid
+                    end
+                    if not u and type(units_tbl) == "table" then u = units_tbl[eq_uuid] end
+                end
             end
             if type(u) == "table" then
-                local found = {}
+                local found, ukeys = {}, {}
                 for k, v in pairs(u) do
-                    local lk = string.lower(tostring(k))
-                    if string.find(lk, "relic", 1, true) or string.find(lk, "artifact", 1, true) or lk == "further_modifiers" then
-                        found[tostring(k)] = dump(v, 4)
+                    local ks = tostring(k)
+                    local lk = string.lower(ks)
+                    table.insert(ukeys, ks .. ":" .. type(v))
+                    if string.find(lk, "relic", 1, true) or string.find(lk, "artifact", 1, true) or string.find(lk, "equip", 1, true) or string.find(lk, "item", 1, true) or lk == "further_modifiers" then
+                        found[ks] = dump(v, 4)
                     end
                 end
+                table.insert(p.team_unit_keys, { slot = slot_num, uuid = tostring(slot_uuid or u.uuid or ""), unit_id = tostring(u.unit_id or ""), keys = ukeys })
                 if next(found) ~= nil then
-                    table.insert(p.unit_relic_fields, { slot = slot_num, uuid = tostring(u.uuid or ""), unit_id = tostring(u.unit_id or ""), fields = found })
+                    table.insert(p.unit_relic_fields, { slot = slot_num, uuid = tostring(slot_uuid or u.uuid or ""), unit_id = tostring(u.unit_id or ""), fields = found })
                 end
             end
         end
@@ -1462,8 +1693,8 @@ local function build_relic_probe()
     return ok and json or nil
 end
 
--- v3.19+: stats ที่สุ่มได้ (ตัวคูณ เช่น 1.1986 = +19.86%) / Worthiness (stat_luck, เต็ม 400) / kill / takedowns / Limit Break / Relic (v3.26+)
-local function unit_extra(u, relic_index)
+-- v3.19+: stats ที่สุ่มได้ (ตัวคูณ เช่น 1.1986 = +19.86%) / Worthiness (stat_luck, เต็ม 400) / kill / takedowns / Limit Break / Relic (v3.26 / v3.30)
+local function unit_extra(u, relic_index, unit_uuid)
     local out = {}
     if type(u.trait_stats) == "table" then
         local function r4(x) x = tonumber(x) return x and math.floor(x * 10000 + 0.5) / 10000 or nil end
@@ -1473,7 +1704,7 @@ local function unit_extra(u, relic_index)
     out.kills = tonumber(u.total_kills)
     out.takedowns = tonumber(u.total_takedowns)
     pcall(function() out.limitBreak = tonumber(u.further_modifiers.limit_break.current_limit_break) end)
-    pcall(function() out.relic = resolve_unit_relic(u, relic_index) end)
+    pcall(function() out.relic = resolve_unit_relic(u, relic_index, unit_uuid) end)
     return out
 end
 
@@ -1563,16 +1794,17 @@ local function build_inventory()
     end
 
     pcall(function()
-        local _, units_tbl = get_collection()
-        local relic_idx = build_relic_index()
+        local col_data, units_tbl = get_collection()
+        local relic_idx = build_relic_index(units_tbl, col_data)
         if type(units_tbl) == "table" then
             for k, u in pairs(units_tbl) do
                 if type(u) == "table" then
                     local u_info = Units[u.unit_id]
-                    local ex = unit_extra(u, relic_idx)
+                    local unit_uuid = tostring(u.uuid or k)
+                    local ex = unit_extra(u, relic_idx, unit_uuid)
                     table.insert(inv.units, {
-                        stats = ex.stats, worth = ex.worth, kills = ex.kills, takedowns = ex.takedowns, limitBreak = ex.limitBreak, relic = ex.relic, -- v3.20 / v3.26
-                        id = tostring(u.uuid or k),
+                        stats = ex.stats, worth = ex.worth, kills = ex.kills, takedowns = ex.takedowns, limitBreak = ex.limitBreak, relic = ex.relic, -- v3.20 / v3.26 / v3.30
+                        id = unit_uuid,
                         name = (u_info and u_info.name) or tostring(u.unit_id or "Unknown"),
                         rarity = u_info and u_info.rarity and tostring(u_info.rarity) or nil,
                         level = unit_level(u),
@@ -1594,29 +1826,38 @@ local function build_team()
     local team = {}
     pcall(function()
         local col_data, units_tbl = get_collection()
-        local relic_idx = build_relic_index()
+        local relic_idx = build_relic_index(units_tbl, col_data)
         -- ช่องทีมในเกมเป็น "ข้อความ" "1".."6" (GameplaySettings.UNIT_SLOTS) ไม่ใช่ตัวเลข
         for slot_num = 1, TEAM_SLOTS do
             local slot = tostring(slot_num)
-            local u = nil
+            local u, unit_uuid = nil, nil
             if UnitCollectionServiceClient and UnitCollectionServiceClient.get_unit_in_equipped_slot then
-                local ok, _, unit = pcall(UnitCollectionServiceClient.get_unit_in_equipped_slot, slot)
-                if ok then u = unit end
+                local ok, first_ret, unit = pcall(UnitCollectionServiceClient.get_unit_in_equipped_slot, slot)
+                if ok and type(unit) == "table" then
+                    u = unit
+                    if type(first_ret) == "string" and first_ret ~= "" then unit_uuid = first_ret end
+                end
             end
-            if not u and col_data and type(col_data.equipped_units) == "table" and type(units_tbl) == "table" then
-                local uuid = col_data.equipped_units[slot] or col_data.equipped_units[slot_num]
-                u = uuid and units_tbl[uuid]
+            if col_data and type(col_data.equipped_units) == "table" then
+                local eq_uuid = col_data.equipped_units[slot] or col_data.equipped_units[slot_num]
+                if type(eq_uuid) == "string" and eq_uuid ~= "" then
+                    if not unit_uuid or (type(units_tbl) == "table" and not units_tbl[unit_uuid] and units_tbl[eq_uuid]) then
+                        unit_uuid = eq_uuid
+                    end
+                    if not u and type(units_tbl) == "table" then u = units_tbl[eq_uuid] end
+                end
             end
             if type(u) == "table" then
+                if not unit_uuid and u.uuid then unit_uuid = tostring(u.uuid) end
                 local u_info = Units[u.unit_id]
-                local ex = unit_extra(u, relic_idx)
+                local ex = unit_extra(u, relic_idx, unit_uuid)
                 table.insert(team, {
                     stats = ex.stats,
                     worth = ex.worth,
                     kills = ex.kills,
                     takedowns = ex.takedowns,
                     limitBreak = ex.limitBreak,
-                    relic = ex.relic, -- v3.26
+                    relic = ex.relic, -- v3.26 / v3.30
                     slot = slot_num, -- ช่องที่ใส่ในเกม (1-6)
                     unitId = u.unit_id and tostring(u.unit_id) or nil,
                     name = (u_info and u_info.name) or tostring(u.unit_id),
