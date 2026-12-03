@@ -11,7 +11,7 @@ local SYNC_INTERVAL = 5                                     -- ส่งข้�
 local SHOW_ALL_INVENTORY = true        -- (Discord) true = แสดงไอเทมทั้งหมดในกระเป๋า
 local TEST_ON_EXECUTE = false          -- (Discord) true = ส่งข้อความทดสอบทันทีที่รัน
 local AUTO_RERUN = true               -- true = หลังวาร์ปเข้าด่าน/กลับ Lobby ให้สคริปต์รันตัวเองใหม่อัตโนมัติ (v2.0)
-local SCRIPT_VERSION = "aa-webhook-3.31"
+local SCRIPT_VERSION = "aa-webhook-3.37"
 print("[AA Tracker] เริ่มทำงาน " .. SCRIPT_VERSION .. " — ถ้าเห็นข้อความนี้แปลว่าสคริปต์รันได้")
 
 -- ค่าที่ส่งต่อมาจากรอบก่อนวาร์ป (ตอนสคริปต์รันตัวเองใหม่หลังวาร์ป) จะทับค่าด้านบน
@@ -1702,6 +1702,212 @@ local function build_relic_probe()
     return ok and json or nil
 end
 
+-- v3.34: ข้อมูลดิบของเควส (quest_handler) และ Gold Shop ไว้ให้แอดมินดูโครงสร้างจริงก่อนเขียนตัวอ่าน
+-- อ่านอย่างเดียว ไม่เรียกฟังก์ชันของเกม • ส่งไม่เกิน 3 นาทีครั้ง • เฉพาะแอดมิน ไม่ส่งออกหน้าลูกค้า/สาธารณะ
+local last_quest_probe = PROBE_BOOT_AT - 180 + 90
+-- v3.36: หาหน้าต่าง Gold Shop ใน PlayerGui (ScreenGui ที่มีป้าย "Gold Shop") — มีเฉพาะตอนเกมสร้างหน้าต่างร้านแล้ว
+local function find_gold_shop_gui()
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    if not pg then return nil end
+    for _, g in ipairs(pg:GetChildren()) do
+        if g:IsA("ScreenGui") then
+            for _, d in ipairs(g:GetDescendants()) do
+                if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Text == "Gold Shop" then return g end
+            end
+        end
+    end
+    return nil
+end
+
+-- v3.36: ของในร้าน Gold Shop จากหน้าต่างร้าน: ช่องละ "Qt.N" + ราคา + ชื่อ (+รูป) และเวลาเติมของ (วินาที)
+-- อ่านทุก 60 วิ ถ้าหน้าต่างยังไม่เคยถูกสร้าง = ไม่ส่ง (เว็บเก็บรอบล่าสุดไว้จนถึงเวลาเติมของ)
+-- หาหน้าต่างทุก 10 วิ (เปิดร้านแป๊บเดียวก็ไม่พลาด) • สแกนเจอของแล้วพักรอบละ 60 วิ
+local last_gold_scan, last_gold_try = 0, 0
+local function build_gold_shop()
+    local now = os.time()
+    if (now - last_gold_scan) < 60 or (now - last_gold_try) < 10 then return nil end
+    last_gold_try = now
+    local root = find_gold_shop_gui()
+    if not root then return nil end
+    local function plain(s) return (string.gsub(tostring(s or ""), "<[^>]->", "")) end
+    local out = { items = {} }
+    local cells = {}
+    for _, d in ipairs(root:GetDescendants()) do
+        if d:IsA("TextLabel") then
+            local tx = plain(d.Text)
+            local h, m, s = string.match(tx, "Restocks in:%s*(%d+):(%d+):(%d+)")
+            if h then out.restockIn = tonumber(h) * 3600 + tonumber(m) * 60 + tonumber(s) end
+            local qty = string.match(tx, "^%s*Qt%.?%s*(%d+)%s*$")
+            if qty and #out.items < 80 then
+                -- ช่องของ = บรรพบุรุษใกล้สุดที่มีตัวเลขราคาอีกป้าย (ขึ้นไปไม่เกิน 3 ชั้น)
+                local cell, price, name, img = d.Parent, nil, nil, nil
+                for _ = 1, 3 do
+                    if not cell or cells[cell] then break end
+                    for _, c in ipairs(cell:GetDescendants()) do
+                        if c:IsA("TextLabel") and c ~= d then
+                            local ct = plain(c.Text)
+                            if string.match(ct, "^%s*[%d,]+%s*$") then price = price or tonumber((string.gsub(ct, "[,%s]", "")))
+                            elseif ct ~= "" and not string.match(ct, "^%s*Qt") then name = name or ct end
+                        elseif c:IsA("ImageLabel") and not img then
+                            img = normalize_asset_id(c.Image)
+                        end
+                    end
+                    if price and name then break end
+                    cell = cell.Parent
+                end
+                if cell and price and name and not cells[cell] then
+                    cells[cell] = true
+                    local grp = cell.Parent and cell.Parent.Parent and (cell.Parent.Parent.Name .. "/" .. cell.Parent.Name) or nil
+                    table.insert(out.items, { name = string.sub(name, 1, 40), qty = tonumber(qty), price = price, image = img, group = grp })
+                end
+            end
+        end
+    end
+    if #out.items > 0 then last_gold_scan = now end
+    if #out.items == 0 and not out.restockIn then return nil end
+    return out
+end
+
+-- v3.36: เควสที่รีเฟรชทุกวัน (Daily / Infinite / ภารกิจอีเวนต์รายวัน) แบบจัดรูป — อ่านอย่างเดียว ไม่เรียกฟังก์ชันเกม
+-- เควสที่ทำเสร็จจะหายไปจากรายการ (เว็บจำรายการของวันนั้นไว้แล้วนับที่หายไปเป็น "เสร็จ")
+local function build_daily_quests()
+    local sess = GUIService.session or {}
+    local qh = sess.quest_handler
+    local qpd = type(qh) == "table" and qh.quest_profile_data or nil
+    if type(qpd) ~= "table" or type(qpd.quests) ~= "table" then return nil end
+    local function flat(t, out, prefix, depth)
+        if type(t) ~= "table" or depth > 3 then return end
+        local n = 0
+        for k, v in pairs(t) do
+            n = n + 1
+            if n > 20 then break end
+            local key = prefix ~= "" and (prefix .. "." .. tostring(k)) or tostring(k)
+            if type(v) == "number" or type(v) == "boolean" then out[key] = v
+            elseif type(v) == "string" and #v <= 60 then out[key] = v
+            elseif type(v) == "table" then flat(v, out, key, depth + 1) end
+        end
+    end
+    local list = {}
+    for uuid, q in pairs(qpd.quests) do
+        if #list >= 40 then break end
+        if type(q) == "table" and type(q.quest_info) == "table" then
+            local qt = tostring(q.quest_type or "")
+            local info = q.quest_info
+            if qt == "daily" or qt == "infinite" or (qt == "event" and info._event_repeatable_quest == true) then
+                local cls = type(info.quest_class) == "table" and info.quest_class or {}
+                local rw, cl = {}, {}
+                flat(info.quest_reward, rw, "", 0)
+                flat(cls, cl, "", 0)
+                table.insert(list, {
+                    id = tostring(q.uuid or uuid), type = qt, key = info.id and tostring(info.id) or nil,
+                    name = tostring(info.quest_name or ""), desc = tostring(info.quest_desc or ""),
+                    order = tonumber(info._infinite_quest_order), expiry = tonumber(info.expiry_time),
+                    progress = type(q.quest_progress) == "table" and tonumber(q.quest_progress.amount) or nil,
+                    need = tonumber(cls.amount), cls = cl, reward = rw,
+                })
+            end
+        end
+    end
+    return { refreshedAt = tonumber(qpd.last_daily_quest_time), list = list }
+end
+
+local function build_quest_probe()
+    if (os.time() - last_quest_probe) < 180 then return nil end
+    last_quest_probe = os.time()
+    local seen = {}
+    local function dump(v, depth)
+        local t = typeof(v)
+        if t == "string" then return #v > 140 and string.sub(v, 1, 140) or v end
+        if t == "number" or t == "boolean" then return v end
+        if t == "Instance" then return "<" .. v.ClassName .. ":" .. v.Name .. ">" end
+        if t == "function" then return "<fn>" end
+        if t ~= "table" then return "<" .. t .. ">" end
+        if seen[v] then return "<seen>" end
+        if depth <= 0 then return "<table>" end
+        seen[v] = true
+        local o, n = {}, 0
+        for k, x in pairs(v) do n = n + 1 if n > 40 then o["..."] = "more" break end o[tostring(k)] = dump(x, depth - 1) end
+        return o
+    end
+    local function has(s, words)
+        s = string.lower(tostring(s))
+        for _, w in ipairs(words) do if string.find(s, w, 1, true) then return true end end
+        return false
+    end
+    local QW = { "quest", "daily", "mission", "task" }
+    local SW = { "shop", "stock", "merchant", "store" }
+    local p = { quest_handler = nil, sess_hits = {}, profile_hits = {}, data_mods = {}, modules = {}, gui_quest = {}, gui_shop = {} }
+    pcall(function()
+        local sess = GUIService.session or {}
+        p.quest_handler = dump(sess.quest_handler, 5)
+        for k, v in pairs(sess) do
+            local ks = tostring(k)
+            if ks ~= "quest_handler" and (has(ks, QW) or has(ks, SW)) then p.sess_hits[ks] = dump(v, 4) end
+        end
+    end)
+    pcall(function()
+        local sess = GUIService.session or {}
+        local holders = { profile_data = sess.profile_data, player = sess.player, inventory = sess.inventory }
+        for hn, h in pairs(holders) do
+            if type(h) == "table" then
+                for k, v in pairs(h) do
+                    local ks = tostring(k)
+                    if has(ks, QW) or has(ks, SW) or has(ks, { "gold", "restock" }) then p.profile_hits[hn .. "." .. ks] = dump(v, 4) end
+                end
+            end
+        end
+    end)
+    pcall(function()
+        for _, nm in ipairs({ "Quests", "QuestData", "DailyQuests", "Quest", "GoldShop", "Shop", "ShopData", "ShopItems", "Shops" }) do
+            local ok, d = pcall(Loader.load_data, script, nm)
+            if ok and type(d) == "table" then p.data_mods[nm] = dump(d, 3) end
+        end
+    end)
+    pcall(function()
+        local mods = {}
+        for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
+            if #mods >= 60 then break end
+            if d:IsA("ModuleScript") and (has(d.Name, QW) or has(d.Name, SW)) then table.insert(mods, d:GetFullName()) end
+        end
+        p.modules = mods
+    end)
+    pcall(function()
+        for _, g in ipairs(LocalPlayer.PlayerGui:GetChildren()) do
+            if g:IsA("ScreenGui") then
+                for _, d in ipairs(g:GetDescendants()) do
+                    if #p.gui_quest >= 80 and #p.gui_shop >= 120 then break end
+                    if d:IsA("TextLabel") and d.Text and d.Text ~= "" then
+                        local fn = d:GetFullName()
+                        local line = fn .. " = " .. string.sub(d.Text, 1, 80)
+                        if (has(fn, QW) or has(d.Text, { "quests refresh", "daily quest" })) and #p.gui_quest < 80 then
+                            table.insert(p.gui_quest, line)
+                        elseif (has(fn, SW) or has(d.Text, { "restocks in", "gold shop" })) and #p.gui_shop < 120 then
+                            table.insert(p.gui_shop, line)
+                        end
+                    end
+                end
+            end
+        end
+    end)
+    -- v3.36: โครงหน้าต่าง Gold Shop (ถ้าเปิดอยู่) ไว้ปรับตัวอ่านร้านให้ตรง
+    pcall(function()
+        local root = find_gold_shop_gui()
+        if not root then return end
+        p.gui_gold = {}
+        for _, d in ipairs(root:GetDescendants()) do
+            if #p.gui_gold >= 160 then break end
+            if d:IsA("TextLabel") or d:IsA("TextButton") then
+                table.insert(p.gui_gold, d:GetFullName() .. " = " .. string.sub(d.Text or "", 1, 60) .. (d.Visible and "" or " [hidden]"))
+            elseif d:IsA("ImageLabel") and d.Image ~= "" then
+                table.insert(p.gui_gold, d:GetFullName() .. " <img " .. d.Image .. ">")
+            end
+        end
+    end)
+    if p.quest_handler == nil and next(p.sess_hits) == nil and next(p.profile_hits) == nil and next(p.data_mods) == nil and #p.gui_quest == 0 and #p.gui_shop == 0 then return nil end
+    local ok, json = pcall(function() return HttpService:JSONEncode(p) end)
+    return ok and json or nil
+end
+
 -- v3.19+: stats ที่สุ่มได้ (ตัวคูณ เช่น 1.1986 = +19.86%) / Worthiness (stat_luck, เต็ม 400) / kill / takedowns / Limit Break / Relic (v3.26 / v3.30)
 local function unit_extra(u, relic_index, unit_uuid)
     local out = {}
@@ -1794,6 +2000,8 @@ local function build_inventory()
                 if r_entry then
                     if eq_unit then entry.equipped = true end
                     if r_entry.level ~= nil then entry.level = r_entry.level end
+                    -- v3.33: ส่งสเตตัสของ Relic ทุกชิ้นในกระเป๋า (ไม่ใช่แค่ชิ้นที่สวมใส่) ให้หน้าแท็บ Relic เทียบเกรดได้
+                    if type(r_entry.stats) == "table" and #r_entry.stats > 0 then entry.relicStats = r_entry.stats end
                     if r_entry.passive or r_entry.desc then entry.desc = r_entry.passive or r_entry.desc end
                     if not entry.image and r_entry.image then entry.image = r_entry.image end
                 end
@@ -2092,6 +2300,23 @@ local function build_status()
             st.portalLanes = tonumber(level_data._portal_lanes)
         end
     end)
+    -- v3.35: คนอื่นที่อยู่ในด่านเดียวกัน (ชื่อ/ชื่อเล่น/ไอดี/เลเวลถ้ามี) — เว็บปิดชื่อบางส่วนในหน้าสาธารณะ/ลูกค้า
+    pcall(function()
+        local mates = {}
+        for _, pl in ipairs(Players:GetPlayers()) do
+            if pl ~= LocalPlayer and #mates < 12 then
+                local lv = nil
+                pcall(function()
+                    lv = tonumber(pl:GetAttribute("level") or pl:GetAttribute("Level"))
+                    local ls = pl:FindFirstChild("leaderstats")
+                    local v = ls and (ls:FindFirstChild("Level") or ls:FindFirstChild("level"))
+                    if not lv and v then lv = tonumber(v.Value) end
+                end)
+                table.insert(mates, { userId = tostring(pl.UserId), name = pl.Name, displayName = pl.DisplayName, level = lv })
+            end
+        end
+        st.players = mates
+    end)
     -- v3.25: บัฟ/ดีบัฟของด่าน (Misty Village / Raid / Challenge / Portal):
     -- แก้สูตรตัวคูณ _weak_against (ไม่บวก 1 ทับค่าตัวคูณ >= 1), อ่าน _portal_modifiers/_challenge เพิ่ม,
     -- และกรอง GameModifiers ที่เป็นคีย์ระบบ หรือซ้ำกับสภาพอากาศ (เช่น downpour = -30% ระยะ) และโหมด Dungeon ออก
@@ -2105,7 +2330,8 @@ local function build_status()
         local level_data = Loader.LevelData or {}
         local level_tbl = level_data.id and Levels[level_data.id]
         local in_dungeon = (level_data._dungeon ~= nil) or (level_data.dungeon_depth ~= nil) or (string.find(string.lower(tostring(map_name or "")), "dungeon", 1, true) ~= nil)
-        -- 1) จุดอ่อนธาตุของศัตรู (บัฟผู้เล่น: ค่า < 1 เช่น 0.5 คือ +50% = ×1.5 • ค่า >= 1 เช่น 2 คือ ×2 ตรงๆ)
+        -- 1) จุดอ่อนธาตุของศัตรู (บัฟผู้เล่น) — v3.32: amplification คือ "โบนัสที่บวกเพิ่ม" เสมอ
+        --    0.5 = ×1.5, 1 = ×2, 1.5 = ×2.5 (ตรงกับหน้า Level Modifiers ในเกม)
         local weaks = level_data._weak_against or (level_tbl and level_tbl._weak_against)
         if type(weaks) == "table" then
             for _, w in pairs(weaks) do
@@ -2115,8 +2341,7 @@ local function build_status()
                         local raw_amp = tonumber(w.multiplier or w.amplification or w.amp)
                         local mult = 2
                         if raw_amp and raw_amp > 0 then
-                            local effective = (raw_amp < 1) and (1 + raw_amp) or raw_amp
-                            mult = math.floor(effective * 100 + 0.5) / 100
+                            mult = math.floor((1 + raw_amp) * 100 + 0.5) / 100
                         end
                         push({ id = "weak_" .. dt, value = mult, kind = "buff" })
                     end
@@ -2562,6 +2787,12 @@ local function send_website(match)
         if okdp and dprobe then p.defenseProbe = dprobe end
         local okrp, rprobe = pcall(build_relic_probe)
         if okrp and rprobe then p.relicProbe = rprobe end
+        local okqp, qprobe = pcall(build_quest_probe)
+        if okqp and qprobe then p.questProbe = qprobe end
+        local okdq, dq = pcall(build_daily_quests)
+        if okdq and dq then p.dailyQuests = dq end
+        local okgs, gshop = pcall(build_gold_shop)
+        if okgs and gshop then p.goldShop = gshop end
         local okp, probe = pcall(build_dungeon_probe)
         if okp and probe then p.dungeonProbe = probe end
         if match then p.match = match end
