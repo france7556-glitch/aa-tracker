@@ -11,7 +11,7 @@ local SYNC_INTERVAL = 5                                     -- ส่งข้�
 local SHOW_ALL_INVENTORY = true        -- (Discord) true = แสดงไอเทมทั้งหมดในกระเป๋า
 local TEST_ON_EXECUTE = false          -- (Discord) true = ส่งข้อความทดสอบทันทีที่รัน
 local AUTO_RERUN = true               -- true = หลังวาร์ปเข้าด่าน/กลับ Lobby ให้สคริปต์รันตัวเองใหม่อัตโนมัติ (v2.0)
-local SCRIPT_VERSION = "aa-webhook-3.37"
+local SCRIPT_VERSION = "aa-webhook-3.38"
 print("[AA Tracker] เริ่มทำงาน " .. SCRIPT_VERSION .. " — ถ้าเห็นข้อความนี้แปลว่าสคริปต์รันได้")
 
 -- ค่าที่ส่งต่อมาจากรอบก่อนวาร์ป (ตอนสคริปต์รันตัวเองใหม่หลังวาร์ป) จะทับค่าด้านบน
@@ -60,6 +60,13 @@ local WeatherData = nil
 pcall(function() WeatherData = Loader.load_data(script, "Weather") end)
 local DefensesData = nil
 pcall(function() DefensesData = Loader.load_data(script, "Defenses") end)
+local UniqueRelicEffects, DamageTypesData, WavesData = nil, nil, nil
+pcall(function() UniqueRelicEffects = Loader.load_data(script, "UniqueRelicEffects") end)
+pcall(function() DamageTypesData = Loader.load_data(script, "DamageTypes") end)
+pcall(function() WavesData = Loader.load_data(script, "Waves") end)
+local DungeonServiceCore, GoldShopServiceClient = nil, nil
+pcall(function() DungeonServiceCore = Loader.load_core_service(script, "DungeonServiceCore") end)
+pcall(function() GoldShopServiceClient = Loader.load_client_service(script, "GoldShopServiceClient") end)
 local RelicsData, RelicServiceClient = nil, nil
 pcall(function()
     for _, nm in ipairs({ "Relics", "RelicData", "Artifacts", "RelicItems", "Equipment" }) do
@@ -550,7 +557,8 @@ local function unique_category(info, u_item)
 end
 
 -- v3.13: รายละเอียดในประตู (จำนวนทาง + บัฟ/ดีบัฟ) — ชื่อช่องข้อมูลของเกมไม่ตายตัว จึงค้นจากชื่อคีย์
-local PORTAL_MOD_MODULES = { "Modifiers", "PortalModifiers", "LevelModifiers", "Challenges", "ChallengeData", "Mutators", "PortalChallenges", "Weather" }
+local PORTAL_MOD_MODULES = { "LevelModifiers", "Modifiers", "PortalModifiers", "Challenges", "ChallengeData", "Mutators", "PortalChallenges", "Weather" }
+local CHALLENGE_MOD_ALIAS = { double_cost = "high_cost", mini_range = "short_range_5" }
 local portal_db = nil
 local function portal_lookup(id)
     if portal_db == nil then
@@ -562,14 +570,18 @@ local function portal_lookup(id)
             end)
         end
     end
+    local lookup_id = CHALLENGE_MOD_ALIAS[id] or id
     for _, d in ipairs(portal_db) do
-        local e = d[id]
+        local e = d[id] or (lookup_id ~= id and d[lookup_id]) or nil
         if type(e) == "table" then
             local name = e.name or e.display_name or e.title
             local desc = e.description or e.desc or e.text
             local good = e.positive or e.is_positive or e.is_buff or e.buff
             local kind = nil
             if good == true then kind = "buff" elseif good == false then kind = "debuff" end
+            if not kind and type(lookup_id) == "string" and string.sub(string.lower(lookup_id), 1, 8) == "low_cost" then
+                kind = "buff"
+            end
             if type(e.type) == "string" then
                 local t = string.lower(e.type)
                 if string.find(t, "debuff", 1, true) or string.find(t, "neg", 1, true) or string.find(t, "curse", 1, true) then kind = "debuff"
@@ -1315,12 +1327,82 @@ local function build_relic_entry(u_item, raw_inline, units_tbl)
     if passive and desc and passive == desc then desc = nil end
 
     local stats, seen = {}, {}
-    relic_collect_stats(data, stats, seen, 0)
-    if ud and ud ~= data then relic_collect_stats(ud, stats, seen, 0) end
-    if type(cfg) == "table" then relic_collect_stats(cfg, stats, seen, 1) end
-    if type(info) == "table" then
-        for _, sub in ipairs({ info.stats, info.buffs, info.modifiers, info.relic_stats, info.bonuses, info.stat_bonuses, info_usage }) do
-            if type(sub) == "table" then relic_collect_stats(sub, stats, seen, 1) end
+    -- v3.38: แกะโครงสร้าง _unique_relic_data ของเกมตรง ๆ (_core_damage_type_buffs + _unique_relic_effects)
+    -- แยกชื่อธาตุจริง (air_damage/fire_damage/storm_damage ฯลฯ), เก็บทศนิยม 2 ตำแหน่ง, ไม่ชนกันเมื่อมี mul หลายธาตุ,
+    -- และสร้างข้อความ Passive พร้อมตัวเลขที่สุ่มได้จริงจาก UniqueRelicEffects._generate_description_text(params)
+    local RELIC_DT_PREFIX = {
+        physical = "physical",
+        magic = "magic",
+        fire_damage = "fire",
+        water_damage = "aqua",
+        lightning_damage = "storm",
+        air_damage = "air",
+        ice_damage = "rose",
+        light_damage = "light",
+        dark_damage = "dark",
+        true_damage = "true",
+    }
+    local function round2(n) return math.floor(n * 100 + 0.5) / 100 end
+    local has_native_relic = false
+    if type(rd) == "table" then
+        if type(rd._core_damage_type_buffs) == "table" then
+            has_native_relic = true
+            for _, b in pairs(rd._core_damage_type_buffs) do
+                if type(b) == "table" and type(b.damage_type) == "string" then
+                    local dt = RELIC_DT_PREFIX[b.damage_type]
+                        or (type(DamageTypesData) == "table" and type(DamageTypesData.TYPES) == "table"
+                            and type(DamageTypesData.TYPES[b.damage_type]) == "table"
+                            and string.lower(tostring(DamageTypesData.TYPES[b.damage_type].name or "")))
+                        or string.gsub(string.lower(b.damage_type), "_damage$", "")
+                    if tonumber(b.mul) then
+                        relic_push_stat(stats, seen, dt .. "_damage", round2(tonumber(b.mul) * 100), nil, "%")
+                    end
+                    if tonumber(b.pen) then
+                        relic_push_stat(stats, seen, dt .. "_pen", math.floor(tonumber(b.pen) + 0.5), nil, "flat")
+                    end
+                    if tonumber(b.add_upg) then
+                        relic_push_stat(stats, seen, dt .. "_power", round2(tonumber(b.add_upg)), nil, "flat")
+                    end
+                    if tonumber(b.crit) then
+                        relic_push_stat(stats, seen, dt .. "_crit_chance", math.floor(tonumber(b.crit) * 100), nil, "%")
+                    end
+                    if tonumber(b.crit_mul) then
+                        relic_push_stat(stats, seen, dt .. "_crit_multiplier", math.floor(tonumber(b.crit_mul) * 100), nil, "%")
+                    end
+                end
+            end
+        end
+        if type(rd._unique_relic_effects) == "table" then
+            has_native_relic = true
+            local p_parts = {}
+            for _, eff in pairs(rd._unique_relic_effects) do
+                if type(eff) == "table" and type(eff.id) == "string" then
+                    local def = type(UniqueRelicEffects) == "table" and UniqueRelicEffects[eff.id] or nil
+                    if type(def) == "table" and type(def._generate_description_text) == "function" then
+                        local ok_desc, txt = pcall(def._generate_description_text, eff.params or {})
+                        if ok_desc then
+                            if type(txt) == "table" then txt = txt.description or txt.text end
+                            local cleaned = clean_richtext(txt)
+                            if cleaned and cleaned ~= "" then
+                                table.insert(p_parts, cleaned)
+                            end
+                        end
+                    end
+                end
+            end
+            if #p_parts > 0 then
+                passive = table.concat(p_parts, " • ")
+            end
+        end
+    end
+    if not has_native_relic then
+        relic_collect_stats(data, stats, seen, 0)
+        if ud and ud ~= data then relic_collect_stats(ud, stats, seen, 0) end
+        if type(cfg) == "table" then relic_collect_stats(cfg, stats, seen, 1) end
+        if type(info) == "table" then
+            for _, sub in ipairs({ info.stats, info.buffs, info.modifiers, info.relic_stats, info.bonuses, info.stat_bonuses, info_usage }) do
+                if type(sub) == "table" then relic_collect_stats(sub, stats, seen, 1) end
+            end
         end
     end
 
@@ -1721,48 +1803,108 @@ end
 
 -- v3.36: ของในร้าน Gold Shop จากหน้าต่างร้าน: ช่องละ "Qt.N" + ราคา + ชื่อ (+รูป) และเวลาเติมของ (วินาที)
 -- อ่านทุก 60 วิ ถ้าหน้าต่างยังไม่เคยถูกสร้าง = ไม่ส่ง (เว็บเก็บรอบล่าสุดไว้จนถึงเวลาเติมของ)
--- หาหน้าต่างทุก 10 วิ (เปิดร้านแป๊บเดียวก็ไม่พลาด) • สแกนเจอของแล้วพักรอบละ 60 วิ
+-- v3.38: อ่านร้าน Gold Shop จาก GoldShopServiceClient.shop_items_for_sale ตรง ๆ (ใช้ได้ทันทีใน Lobby แม้ไม่ได้เปิดหน้าร้าน!)
+-- + อ่านเวลารีสต็อก NextTime จาก GUIService.gold_shop_ui และ fallback ไปสแกน GUI เดิมถ้า service ยังไม่โหลด
 local last_gold_scan, last_gold_try = 0, 0
 local function build_gold_shop()
     local now = os.time()
     if (now - last_gold_scan) < 60 or (now - last_gold_try) < 10 then return nil end
     last_gold_try = now
-    local root = find_gold_shop_gui()
-    if not root then return nil end
     local function plain(s) return (string.gsub(tostring(s or ""), "<[^>]->", "")) end
     local out = { items = {} }
-    local cells = {}
-    for _, d in ipairs(root:GetDescendants()) do
-        if d:IsA("TextLabel") then
-            local tx = plain(d.Text)
-            local h, m, s = string.match(tx, "Restocks in:%s*(%d+):(%d+):(%d+)")
+
+    -- 1) อ่านเวลารีสต็อกจาก GUIService.gold_shop_ui.NextTime (อัปเดตทุกวิใน Lobby แม้ปิดหน้าร้านอยู่)
+    pcall(function()
+        local ui = GUIService and GUIService.gold_shop_ui
+        local nt = ui and ui.NextTime
+        if nt and nt.Text then
+            local h, m, s = string.match(plain(nt.Text), "Restocks in:%s*(%d+):(%d+):(%d+)")
             if h then out.restockIn = tonumber(h) * 3600 + tonumber(m) * 60 + tonumber(s) end
-            local qty = string.match(tx, "^%s*Qt%.?%s*(%d+)%s*$")
-            if qty and #out.items < 80 then
-                -- ช่องของ = บรรพบุรุษใกล้สุดที่มีตัวเลขราคาอีกป้าย (ขึ้นไปไม่เกิน 3 ชั้น)
-                local cell, price, name, img = d.Parent, nil, nil, nil
-                for _ = 1, 3 do
-                    if not cell or cells[cell] then break end
-                    for _, c in ipairs(cell:GetDescendants()) do
-                        if c:IsA("TextLabel") and c ~= d then
-                            local ct = plain(c.Text)
-                            if string.match(ct, "^%s*[%d,]+%s*$") then price = price or tonumber((string.gsub(ct, "[,%s]", "")))
-                            elseif ct ~= "" and not string.match(ct, "^%s*Qt") then name = name or ct end
-                        elseif c:IsA("ImageLabel") and not img then
-                            img = normalize_asset_id(c.Image)
+        end
+    end)
+
+    -- 2) อ่านสินค้าทั้งหมดจาก GoldShopServiceClient.shop_items_for_sale + หักยอดที่ซื้อไปแล้วจาก profile_data.gold_shop_data
+    pcall(function()
+        local svc = GoldShopServiceClient
+        local sale = type(svc) == "table" and type(svc.shop_items_for_sale) == "table" and svc.shop_items_for_sale or nil
+        if not sale then return end
+        local sess = GUIService and GUIService.session or {}
+        local gsd = type(sess.profile_data) == "table" and type(sess.profile_data.gold_shop_data) == "table" and sess.profile_data.gold_shop_data or nil
+        local bought = (gsd and type(gsd.bought_items) == "table") and gsd.bought_items or {}
+        local ordered = {}
+        for k, v in pairs(sale) do
+            if type(v) == "table" and type(v.id) == "string" then
+                local price = tonumber(v.gold_cost)
+                    or (type(v.resource_cost) == "table" and string.lower(tostring(v.resource_cost.id or "")) == "gold" and tonumber(v.resource_cost.amount))
+                    or nil
+                local stock = tonumber(v.stock)
+                if price and stock then
+                    local info = Items[v.id]
+                    local nm = (type(info) == "table" and type(info.name) == "string" and info.name ~= "") and info.name or v.id
+                    local used = tonumber(bought[k]) or 0
+                    local avail = math.max(0, math.floor(stock - used))
+                    local img = extract_asset_id(info, "ItemIcons", v.id)
+                    table.insert(ordered, {
+                        order = tonumber(v.LayoutOrder) or 999,
+                        name = string.sub(nm, 1, 40),
+                        qty = avail,
+                        price = math.floor(price),
+                        image = img,
+                        group = type(v.category) == "string" and v.category or nil,
+                    })
+                end
+            end
+        end
+        table.sort(ordered, function(a, b)
+            if a.order ~= b.order then return a.order < b.order end
+            return a.name < b.name
+        end)
+        for i = 1, math.min(#ordered, 80) do
+            local it = ordered[i]
+            table.insert(out.items, { name = it.name, qty = it.qty, price = it.price, image = it.image, group = it.group })
+        end
+    end)
+
+    -- 3) Fallback: ถ้า service ยังไม่ส่งของมา ลองอ่านจากหน้าต่าง GoldShop GUI แบบเดิม
+    if #out.items == 0 then
+        local root = find_gold_shop_gui()
+        if root then
+            local cells = {}
+            for _, d in ipairs(root:GetDescendants()) do
+                if d:IsA("TextLabel") then
+                    local tx = plain(d.Text)
+                    if not out.restockIn then
+                        local h, m, s = string.match(tx, "Restocks in:%s*(%d+):(%d+):(%d+)")
+                        if h then out.restockIn = tonumber(h) * 3600 + tonumber(m) * 60 + tonumber(s) end
+                    end
+                    local qty = string.match(tx, "^%s*Qt%.?%s*(%d+)%s*$")
+                    if qty and #out.items < 80 then
+                        local cell, price, name, img = d.Parent, nil, nil, nil
+                        for _ = 1, 3 do
+                            if not cell or cells[cell] then break end
+                            for _, c in ipairs(cell:GetDescendants()) do
+                                if c:IsA("TextLabel") and c ~= d then
+                                    local ct = plain(c.Text)
+                                    if string.match(ct, "^%s*[%d,]+%s*$") then price = price or tonumber((string.gsub(ct, "[,%s]", "")))
+                                    elseif ct ~= "" and not string.match(ct, "^%s*Qt") then name = name or ct end
+                                elseif c:IsA("ImageLabel") and not img then
+                                    img = normalize_asset_id(c.Image)
+                                end
+                            end
+                            if price and name then break end
+                            cell = cell.Parent
+                        end
+                        if cell and price and name and not cells[cell] then
+                            cells[cell] = true
+                            local grp = cell.Parent and cell.Parent.Parent and (cell.Parent.Parent.Name .. "/" .. cell.Parent.Name) or nil
+                            table.insert(out.items, { name = string.sub(name, 1, 40), qty = tonumber(qty), price = price, image = img, group = grp })
                         end
                     end
-                    if price and name then break end
-                    cell = cell.Parent
-                end
-                if cell and price and name and not cells[cell] then
-                    cells[cell] = true
-                    local grp = cell.Parent and cell.Parent.Parent and (cell.Parent.Parent.Name .. "/" .. cell.Parent.Name) or nil
-                    table.insert(out.items, { name = string.sub(name, 1, 40), qty = tonumber(qty), price = price, image = img, group = grp })
                 end
             end
         end
     end
+
     if #out.items > 0 then last_gold_scan = now end
     if #out.items == 0 and not out.restockIn then return nil end
     return out
@@ -2256,6 +2398,31 @@ local function boss_info()
     return nil, nil
 end
 
+-- v3.38: หาจำนวนเวฟทั้งหมดของด่านจากข้อมูลจริงในเกม (_override_infinite_bound_waves / Waves[wkey].waves)
+local function get_stage_max_wave(level_data, level_tbl)
+    if type(level_data) ~= "table" then level_data = {} end
+    local bound = tonumber(level_data._override_infinite_bound_waves)
+        or (type(level_tbl) == "table" and tonumber(level_tbl._override_infinite_bound_waves))
+        or tonumber(level_data.num_waves)
+        or (type(level_tbl) == "table" and tonumber(level_tbl.num_waves))
+    if bound and bound > 0 then return math.floor(bound) end
+    if level_data.infinite == true or (type(level_tbl) == "table" and level_tbl.infinite == true) then
+        return nil
+    end
+    local wkey = level_data.waves or (type(level_tbl) == "table" and level_tbl.waves)
+    if type(WavesData) == "table" and type(wkey) == "string" then
+        local wtbl = WavesData[wkey]
+        if type(wtbl) == "table" then
+            local wb = tonumber(wtbl._override_infinite_bound_waves)
+            if wb and wb > 0 then return math.floor(wb) end
+            if wtbl.infinite ~= true and type(wtbl.waves) == "table" and #wtbl.waves > 0 then
+                return #wtbl.waves
+            end
+        end
+    end
+    return nil
+end
+
 local function build_status()
     if Loader.IsLobby then
         return { state = "lobby", text = "อยู่ใน Lobby", game = "Anime Adventures" }
@@ -2271,12 +2438,10 @@ local function build_status()
     pcall(function()
         local w = workspace:FindFirstChild("_wave_num")
         st.wave = w and tonumber(w.Value) or nil
-        -- จำนวน Wave ทั้งหมด: ด่านแบบไม่สิ้นสุดที่มีจุดจบ เช่น Summer Hunt = 50 (ข้อมูลด่านของเกม)
+        -- จำนวน Wave ทั้งหมดของด่าน (อ่านตรงจาก _override_infinite_bound_waves หรือ #Waves[wkey].waves)
         local level_data = Loader.LevelData or {}
         local level_tbl = level_data.id and Levels[level_data.id]
-        st.maxWave = tonumber(level_data._override_infinite_bound_waves)
-            or (level_tbl and tonumber(level_tbl._override_infinite_bound_waves))
-            or nil
+        st.maxWave = get_stage_max_wave(level_data, level_tbl)
     end)
     -- บัฟ/สภาพด่านที่เกมโชว์ในด่าน (v2.2): สภาพอากาศ, บูสรางวัลจากยูนิต/สกิน, โบนัสปาร์ตี้, Tier พอร์ทัล
     pcall(function()
@@ -2348,14 +2513,14 @@ local function build_status()
                 end
             end
         end
-        -- 2) ต้านทานธาตุของศัตรู (ดีบัฟผู้เล่น)
+        -- 2) ต้านทานธาตุของศัตรู (ดีบัฟผู้เล่น) — v3.38: อ่าน s.resistance ของเกมตรง ๆ ด้วย
         local strongs = level_data._strong_against or (level_tbl and level_tbl._strong_against)
         if type(strongs) == "table" then
             for _, s in pairs(strongs) do
                 if type(s) == "table" then
                     local dt = s.damage_type or s.type or s.element
                     if type(dt) == "string" and dt ~= "" then
-                        local val = tonumber(s.amplification or s.reduction or s.multiplier or s.value)
+                        local val = tonumber(s.resistance or s.amplification or s.reduction or s.multiplier or s.value)
                         push({ id = "strong_" .. dt, value = val or true, kind = "debuff" })
                     end
                 end
@@ -2525,6 +2690,15 @@ end
 local DUNGEON_DATA_MODULES = { "DungeonItems", "DungeonItemData", "Dungeon", "DungeonData", "Roguelike", "RoguelikeItems", "DungeonRelics", "DungeonCurses", "Curses", "Relics" }
 local dungeon_db = nil
 local function dungeon_lookup(id)
+    -- v3.38: อ่านชื่อและคำอธิบายจริงของไอเทม/คำสาปดันเจี้ยนทั้ง 47 ชิ้นจาก DungeonServiceCore.ITEMS ตรง ๆ ก่อน
+    if type(DungeonServiceCore) == "table" and type(DungeonServiceCore.ITEMS) == "table" then
+        local e = DungeonServiceCore.ITEMS[id]
+        if type(e) == "table" then
+            local name = e.name or e.display_name or e.title
+            local desc = e.description or e.desc or e.text
+            return type(name) == "string" and name or nil, type(desc) == "string" and desc or nil
+        end
+    end
     if dungeon_db == nil then
         dungeon_db = {}
         for _, mod in ipairs(DUNGEON_DATA_MODULES) do
@@ -2756,7 +2930,7 @@ local function build_match_dungeon()
 end
 
 local function website_enabled()
-    return WEBSITE_API_URL ~= "" and WEBSITE_API_KEY ~= "" and not string.find(WEBSITE_API_KEY, "ใส่_", 1, true)
+    return WEBSITE_API_URL ~= "" and not string.find(WEBSITE_API_KEY, "ใส่_", 1, true)
 end
 
 -- คืนค่า: "ok" = ส่งสำเร็จ, "retry" = ส่งไม่ติดชั่วคราว (เน็ต/เว็บปิด) ควรลองใหม่, "drop" = เว็บปฏิเสธ (เช่นคีย์ผิด) ลองใหม่ก็ไม่ผ่าน
@@ -3183,7 +3357,7 @@ local function check_match_result()
         local w = workspace:FindFirstChild("_wave_num")
         local level_data = Loader.LevelData or {}
         local level_tbl = level_data.id and Levels[level_data.id]
-        local max_wave = tonumber(level_data._override_infinite_bound_waves) or (level_tbl and tonumber(level_tbl._override_infinite_bound_waves))
+        local max_wave = get_stage_max_wave(level_data, level_tbl)
         if w and max_wave and tonumber(w.Value) and tonumber(w.Value) >= max_wave then reached_end = true end
     end)
     if reached_end then return true end
@@ -3254,7 +3428,7 @@ if not http_request then
     return
 end
 if not website_enabled() and not discord_enabled() then
-    warn("[AA Tracker] ยังไม่ได้ใส่คีย์ใน getgenv().AA_TRACKER_CFG = { key = \"...\" } หรือ WEBHOOK_URL")
+    warn("[AA Tracker] ยังไม่ได้ใส่ WEBSITE_API_URL/WEBSITE_API_KEY หรือ WEBHOOK_URL")
 end
 
 -- ==========================================
@@ -3290,12 +3464,6 @@ for attempt = 1, 4 do
     end)
     if src then break end
     task.wait(3)
-end
-if not src then
-    pcall(function()
-        local s = game:HttpGet("https://raw.githubusercontent.com/france7556-glitch/aa-tracker/main/webhook.txt")
-        if type(s) == "string" and #s > 1000 then src = s end
-    end)
 end
 if src and writefile then pcall(writefile, "aa_tracker_cache.lua", src) end
 if not src and readfile and isfile then
